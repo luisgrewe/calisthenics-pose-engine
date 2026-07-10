@@ -216,3 +216,10 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Project-specific
+handstand_videos/
+models/
+
+# macOS
+.DS_Store
