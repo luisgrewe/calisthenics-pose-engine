@@ -24,14 +24,6 @@ from . import jobs  # noqa: E402
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
-# Single mode scales each frame to this height (0 keeps the source size).
-# Compare mode stacks two panels into one 9:16 frame, so the value is the
-# height of the whole canvas — 1920 is a 1080x1920 portrait video.
-ALLOWED_HEIGHTS = {
-    "single": {0, 720, 1080, 1920},
-    "compare": {1280, 1920, 2560},
-}
-
 app = FastAPI(title="Handstand Analyzer API", version="1.0.0")
 
 app.add_middleware(
@@ -72,7 +64,6 @@ def _save_upload(upload: UploadFile) -> str:
 async def analyze(
     files: List[UploadFile] = File(...),
     mode: str = Form("single"),
-    target_height: int = Form(1080),
 ) -> dict:
     if mode not in ("single", "compare"):
         raise HTTPException(400, "mode must be 'single' or 'compare'")
@@ -83,12 +74,9 @@ async def analyze(
             400, f"mode '{mode}' requires exactly {expected} file(s)"
         )
 
-    allowed = ALLOWED_HEIGHTS[mode]
-    if target_height not in allowed:
-        raise HTTPException(
-            400,
-            f"target_height for mode '{mode}' must be one of {sorted(allowed)}",
-        )
+    # Always keep source resolution (0). Compare mode derives its 9:16 canvas
+    # from the native heights of the two clips inside ComparisonAnalyzer.
+    target_height = 0
 
     saved: List[str] = []
     try:

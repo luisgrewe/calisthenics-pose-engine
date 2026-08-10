@@ -139,8 +139,7 @@ calisthenics-pose-engine/
 | `GET` | `/api/jobs/{id}/frame` | Latest preview JPEG |
 | `GET` | `/api/jobs/{id}/download` | Stream result; `?save=1` also copies to Downloads |
 
-`mode`: `single` \| `compare`  
-`target_height`: single `{0, 720, 1080, 1920}` (`0` = source resolution); compare `{1280, 1920, 2560}` (full stacked canvas height).
+`mode`: `single` \| `compare`. Exports keep the source resolution; compare mode sizes its 9:16 canvas from the native heights of the two clips.
 
 In compare mode, audio is taken from the first clip; mux duration follows the rendered video so the longer clip is not truncated.
 

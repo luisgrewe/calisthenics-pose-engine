@@ -46,12 +46,10 @@ export async function getHealth(): Promise<Health> {
 export async function submitAnalysis(
   files: File[],
   mode: Mode,
-  targetHeight: number,
 ): Promise<Job> {
   const form = new FormData();
   files.forEach((file) => form.append("files", file));
   form.append("mode", mode);
-  form.append("target_height", String(targetHeight));
 
   return unwrap<Job>(
     await fetch("/api/analyze", { method: "POST", body: form }),

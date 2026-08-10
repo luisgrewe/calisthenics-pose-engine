@@ -43,7 +43,7 @@ ProgressCallback = Callable[[int, int, Optional[np.ndarray]], None]
 CancelCheck = Callable[[], bool]
 
 # How often the export loop reports progress / emits a preview frame.
-PROGRESS_INTERVAL = 15
+PROGRESS_INTERVAL = 5
 
 
 class ExportCancelled(Exception):
@@ -67,16 +67,12 @@ def _mux_audio(
     duration: Optional[float] = None,
 ) -> None:
     """
-    Copy the audio track from `audio_source` onto `video_path`.
+    Finalise an export: remux audio and re-encode video with ffmpeg.
 
-    The video stream is already H.264 so it is copied, not re-encoded. When
-    ffmpeg is unavailable the rendered file is moved into place unchanged;
-    a silent video is better than a failed export.
-
-    `duration` caps the output at the rendered video's length. In comparison
-    mode the audio comes from one clip while the video runs as long as the
-    longer of the two, so trimming to the shorter stream would cut the video
-    off partway through.
+    OpenCV's built-in avc1 writer is convenient but often produces choppy or
+    broken H.264 at phone resolutions. When ffmpeg is available we re-encode
+    with libx264 (CRF 18) for a stable, browser-friendly file. Without ffmpeg
+    the OpenCV file is moved into place as-is.
     """
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
 
@@ -88,10 +84,15 @@ def _mux_audio(
         "ffmpeg", "-y", "-loglevel", "error",
         "-i", video_path,
         "-i", audio_source,
-        "-c:v", "copy",
+        "-c:v", "libx264",
+        "-preset", "veryfast",
+        "-crf", "18",
+        "-pix_fmt", "yuv420p",
         "-c:a", "aac",
+        "-b:a", "192k",
         "-map", "0:v:0",
-        "-map", "1:a:0?",   # '?' makes audio optional if the source has none
+        "-map", "1:a:0?",
+        "-movflags", "+faststart",
     ]
     if duration and duration > 0:
         cmd += ["-t", f"{duration:.3f}"]
@@ -103,7 +104,7 @@ def _mux_audio(
         subprocess.run(cmd, check=True, capture_output=True)
         os.remove(video_path)
     except (subprocess.CalledProcessError, OSError):
-        # Fall back to the silent render rather than losing the export
+        # Fall back to the silent OpenCV render rather than losing the export
         shutil.move(video_path, output_path)
 
 
@@ -126,7 +127,7 @@ class OneEuroFilter:
         self,
         freq: float = 30.0,
         min_cutoff: float = 1.0,
-        beta: float = 0.005,
+        beta: float = 0.007,
         d_cutoff: float = 1.0,
     ) -> None:
         self._freq = freq
@@ -388,6 +389,15 @@ class HandstandAnalyzer:
         self._height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
         self._rotate_code = self._resolve_rotation(cap)
 
+    def display_size(self) -> Tuple[int, int]:
+        """Frame size after applying orientation metadata (width, height)."""
+        if self._rotate_code in (
+            cv2.ROTATE_90_CLOCKWISE,
+            cv2.ROTATE_90_COUNTERCLOCKWISE,
+        ):
+            return self._height, self._width
+        return self._width, self._height
+
     @staticmethod
     def _resolve_rotation(cap: cv2.VideoCapture) -> Optional[int]:
         try:
@@ -439,21 +449,37 @@ class HandstandAnalyzer:
             return None
         if self._rotate_code is not None:
             frame = cv2.rotate(frame, self._rotate_code)
-        if target_height:
-            frame = self.scale_to_height(frame, target_height)
-        return frame
+        frame = self.scale_to_height(frame, target_height)
+        return self._ensure_even_dims(frame)
 
     @staticmethod
     def scale_to_height(frame: np.ndarray, target_height: int) -> np.ndarray:
-        """Resize preserving aspect ratio. Dimensions are forced even for H.264."""
+        """
+        Resize preserving aspect ratio.
+
+        `target_height == 0` keeps the source resolution (only even-pixel
+        cropping is applied later for H.264).
+        """
         h, w = frame.shape[:2]
         if target_height <= 0 or h == target_height:
             return frame
-        scale = target_height / h
+        scale = target_height / float(h)
+        # Derive both sides from the same scale, then snap to even — forcing
+        # height to an exact pixel value while rounding width independently
+        # can subtly squash the frame.
+        new_h = max(2, int(round(h * scale)) & ~1)
         new_w = max(2, int(round(w * scale)) & ~1)
-        new_h = max(2, target_height & ~1)
         interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
         return cv2.resize(frame, (new_w, new_h), interpolation=interp)
+
+    @staticmethod
+    def _ensure_even_dims(frame: np.ndarray) -> np.ndarray:
+        """H.264 requires even width and height — crop a single pixel if needed."""
+        h, w = frame.shape[:2]
+        eh, ew = h & ~1, w & ~1
+        if eh == h and ew == w:
+            return frame
+        return frame[:eh, :ew]
 
     def analyze_frame(self, frame: np.ndarray, ts_counter: int) -> np.ndarray:
         """Run inference, biomechanics and overlay rendering on one frame."""
@@ -494,18 +520,21 @@ class HandstandAnalyzer:
         tmp_video: Optional[str] = None
         try:
             total = max(1, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+            write_fps = float(max(1.0, round(self._fps, 3)))
 
+            # Probe size from the first frame, then analyse it — do NOT seek
+            # back to 0. Rewinding HEVC/MOV via CAP_PROP_POS_FRAMES is unreliable
+            # and is a common cause of duplicated / skipped / desynced frames.
             first = self.read_frame(target_height)
             if first is None:
                 raise RuntimeError(f"No readable frames in '{self._video_path}'")
             out_h, out_w = first.shape[:2]
-            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
 
             tmp_video = _temp_path(".mp4")
             writer = cv2.VideoWriter(
                 tmp_video,
                 cv2.VideoWriter_fourcc(*"avc1"),
-                self._fps,
+                write_fps,
                 (out_w, out_h),
             )
             if not writer.isOpened():
@@ -513,6 +542,12 @@ class HandstandAnalyzer:
 
             try:
                 idx = 0
+                canvas = self.analyze_frame(first, idx)
+                writer.write(canvas)
+                idx = 1
+                if progress_cb and idx % PROGRESS_INTERVAL == 0:
+                    progress_cb(idx, total, canvas)
+
                 while True:
                     if cancel_check and cancel_check():
                         raise ExportCancelled()
@@ -531,7 +566,7 @@ class HandstandAnalyzer:
 
             _mux_audio(
                 tmp_video, self._video_path, output_path,
-                duration=idx / max(self._fps, 1),
+                duration=idx / write_fps,
             )
             tmp_video = None  # owned by output_path / removed by mux
             return output_path
@@ -1025,57 +1060,87 @@ class ComparisonAnalyzer:
         progress_cb: Optional[ProgressCallback] = None,
         cancel_check: Optional[CancelCheck] = None,
     ) -> str:
-        """Render both videos stacked and write a 9:16 portrait file."""
+        """
+        Render both videos stacked and write a 9:16 portrait file.
+
+        Clips are aligned by wall-clock time, not by frame index. That keeps
+        a 30 fps clip and a 60 fps clip playing at the same real-world speed
+        instead of stretching the faster one into slow motion.
+        """
         self._a.prepare()
         self._b.prepare()
         tmp_video: Optional[str] = None
         try:
+            # 0 = size from the sources: each panel is tall enough for the
+            # taller clip at native height, canvas stays 9:16.
+            if target_height <= 0:
+                _, ha = self._a.display_size()
+                _, hb = self._b.display_size()
+                target_height = max(ha, hb, 1) * 2
+
             out_h = max(2, target_height & ~1)
             out_w = max(2, int(out_h * self.ASPECT_W / self.ASPECT_H) & ~1)
             panel_h = out_h // 2
 
-            total = max(
-                int(self._a._cap.get(cv2.CAP_PROP_FRAME_COUNT)),
-                int(self._b._cap.get(cv2.CAP_PROP_FRAME_COUNT)),
-                1,
-            )
+            fps_a = float(max(1.0, round(self._a._fps, 3)))
+            fps_b = float(max(1.0, round(self._b._fps, 3)))
+            n_a = max(1, int(self._a._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+            n_b = max(1, int(self._b._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+            dur_a = n_a / fps_a
+            dur_b = n_b / fps_b
+            duration = max(dur_a, dur_b)
+
+            # Prefer the higher rate so the smoother source keeps its motion.
+            # The slower clip simply holds its current frame between ticks.
+            out_fps = max(fps_a, fps_b)
+            total = max(1, int(round(duration * out_fps)))
 
             tmp_video = _temp_path(".mp4")
             writer = cv2.VideoWriter(
                 tmp_video,
                 cv2.VideoWriter_fourcc(*"avc1"),
-                self._a._fps,
+                out_fps,
                 (out_w, out_h),
             )
             if not writer.isOpened():
                 raise RuntimeError("Could not open a video writer (avc1/H.264)")
 
             try:
-                idx = 0
                 last_a: Optional[np.ndarray] = None
                 last_b: Optional[np.ndarray] = None
+                idx_a = 0
+                idx_b = 0
+                eof_a = False
+                eof_b = False
 
-                while True:
+                for out_i in range(total):
                     if cancel_check and cancel_check():
                         raise ExportCancelled()
-                    frame_a = self._a.read_frame(panel_h)
-                    frame_b = self._b.read_frame(panel_h)
-                    if frame_a is None and frame_b is None:
-                        break
 
-                    # A finished video freezes on its final rendered frame
-                    if frame_a is not None:
-                        last_a = self._a.analyze_frame(frame_a, idx)
-                    if frame_b is not None:
-                        last_b = self._b.analyze_frame(frame_b, idx)
+                    t = out_i / out_fps
+                    target_a = min(n_a - 1, int(t * fps_a))
+                    target_b = min(n_b - 1, int(t * fps_b))
 
-                    canvas = self._stack(
-                        last_a, last_b, out_w, panel_h
-                    )
+                    while not eof_a and idx_a <= target_a:
+                        frame_a = self._a.read_frame(panel_h)
+                        if frame_a is None:
+                            eof_a = True
+                            break
+                        last_a = self._a.analyze_frame(frame_a, idx_a)
+                        idx_a += 1
+
+                    while not eof_b and idx_b <= target_b:
+                        frame_b = self._b.read_frame(panel_h)
+                        if frame_b is None:
+                            eof_b = True
+                            break
+                        last_b = self._b.analyze_frame(frame_b, idx_b)
+                        idx_b += 1
+
+                    canvas = self._stack(last_a, last_b, out_w, panel_h)
                     writer.write(canvas)
-                    idx += 1
-                    if progress_cb and idx % PROGRESS_INTERVAL == 0:
-                        progress_cb(idx, total, canvas)
+                    if progress_cb and (out_i + 1) % PROGRESS_INTERVAL == 0:
+                        progress_cb(out_i + 1, total, canvas)
 
                 if progress_cb:
                     progress_cb(total, total, None)
@@ -1084,7 +1149,7 @@ class ComparisonAnalyzer:
 
             _mux_audio(
                 tmp_video, self._audio_source, output_path,
-                duration=idx / max(self._a._fps, 1),
+                duration=total / out_fps,
             )
             tmp_video = None
             return output_path

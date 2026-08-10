@@ -4,7 +4,6 @@ import { AlertTriangle, Loader2, VolumeX, Zap } from "lucide-react";
 import { Dropzone } from "@/components/Dropzone";
 import { ModeToggle } from "@/components/ModeToggle";
 import { PreviewStage } from "@/components/PreviewStage";
-import { ResolutionSelect } from "@/components/ResolutionSelect";
 import {
   cancelJob,
   getHealth,
@@ -22,7 +21,6 @@ export default function App() {
   const [mode, setMode] = useState<Mode>("single");
   const [fileA, setFileA] = useState<File | null>(null);
   const [fileB, setFileB] = useState<File | null>(null);
-  const [height, setHeight] = useState(1080);
   const [job, setJob] = useState<Job | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
@@ -35,10 +33,8 @@ export default function App() {
     getHealth().then(setHealth).catch(() => setHealth(null));
   }, []);
 
-  // Resolution presets differ between modes, so reset to each mode's default
   const changeMode = (next: Mode) => {
     setMode(next);
-    setHeight(next === "compare" ? 1920 : 1080);
     if (next === "single") setFileB(null);
   };
 
@@ -85,7 +81,7 @@ export default function App() {
     setSubmitting(true);
     try {
       const files = isCompare ? [fileA!, fileB!] : [fileA!];
-      const created = await submitAnalysis(files, mode, height);
+      const created = await submitAnalysis(files, mode);
       setJob(created);
       startPolling(created.id);
     } catch (err) {
@@ -158,13 +154,6 @@ export default function App() {
                 />
               )}
             </div>
-
-            <ResolutionSelect
-              value={height}
-              onChange={setHeight}
-              compare={isCompare}
-              disabled={busy}
-            />
 
             <button
               onClick={start}
