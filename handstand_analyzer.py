@@ -18,19 +18,93 @@ Model:
           https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
 """
 
+import argparse
 import math
 import os
+import shutil
+import subprocess
 import sys
-import time
-from collections import defaultdict, deque
+import tempfile
+from collections import defaultdict
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import cv2
 import mediapipe as mp
 import numpy as np
 from mediapipe.tasks import python as mp_python
 from mediapipe.tasks.python import vision
+
+import text_overlay
+
+# Callback signature: (current_frame, total_frames, rendered_frame_or_None)
+ProgressCallback = Callable[[int, int, Optional[np.ndarray]], None]
+# Returns True when the caller wants the export to stop.
+CancelCheck = Callable[[], bool]
+
+# How often the export loop reports progress / emits a preview frame.
+PROGRESS_INTERVAL = 15
+
+
+class ExportCancelled(Exception):
+    """Raised when an export is aborted by the caller (e.g. Stop button)."""
+
+
+def _temp_path(suffix: str) -> str:
+    fd, path = tempfile.mkstemp(suffix=suffix)
+    os.close(fd)
+    return path
+
+
+def ffmpeg_available() -> bool:
+    return shutil.which("ffmpeg") is not None
+
+
+def _mux_audio(
+    video_path: str,
+    audio_source: str,
+    output_path: str,
+    duration: Optional[float] = None,
+) -> None:
+    """
+    Copy the audio track from `audio_source` onto `video_path`.
+
+    The video stream is already H.264 so it is copied, not re-encoded. When
+    ffmpeg is unavailable the rendered file is moved into place unchanged;
+    a silent video is better than a failed export.
+
+    `duration` caps the output at the rendered video's length. In comparison
+    mode the audio comes from one clip while the video runs as long as the
+    longer of the two, so trimming to the shorter stream would cut the video
+    off partway through.
+    """
+    os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
+
+    if not ffmpeg_available():
+        shutil.move(video_path, output_path)
+        return
+
+    cmd = [
+        "ffmpeg", "-y", "-loglevel", "error",
+        "-i", video_path,
+        "-i", audio_source,
+        "-c:v", "copy",
+        "-c:a", "aac",
+        "-map", "0:v:0",
+        "-map", "1:a:0?",   # '?' makes audio optional if the source has none
+    ]
+    if duration and duration > 0:
+        cmd += ["-t", f"{duration:.3f}"]
+    else:
+        cmd.append("-shortest")
+    cmd.append(output_path)
+
+    try:
+        subprocess.run(cmd, check=True, capture_output=True)
+        os.remove(video_path)
+    except (subprocess.CalledProcessError, OSError):
+        # Fall back to the silent render rather than losing the export
+        shutil.move(video_path, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -136,122 +210,73 @@ class BiomechanicsResult:
     body_lean: float = 0.0           # degrees shoulder-ankle vector deviates from vertical
     shoulder_elevation: float = 0.0  # normalised ear-shoulder Y gap (shrug detection)
     ankle_deviation: float = 0.0     # horizontal px from wrist plumb line
-    # Session intelligence
-    steadiness: float = 100.0        # 0–100, derived from wrist X velocity
+    inverted: bool = False           # wrist below shoulder below hip below ankle
     alignment_score: float = 0.0     # 0–100 overall quality
     joints: JointCoords = field(default_factory=JointCoords)
     valid: bool = False
 
 
 # ---------------------------------------------------------------------------
-# Stability Tracker
+# Hold Timer
 # ---------------------------------------------------------------------------
 
-class StabilityTracker:
+class HoldTimer:
     """
-    Tracks session-level intelligence across frames:
-      - Steadiness score (rolling wrist-velocity window)
-      - Hold timer (state machine: IDLE → HOLDING → LOST)
-      - Best frame detection (stores frame with highest alignment_score)
+    Measures how long a usable handstand position is sustained.
+
+    Counts frames rather than wall-clock time: an export renders far slower
+    than real time, so a clock-based timer would report durations several
+    times longer than what actually happens in the video.
+
+    Entry and exit use different scores so a pose hovering around the
+    threshold does not make the timer flicker on and off.
     """
 
-    HOLD_ENTRY_SCORE = 60.0
-    HOLD_EXIT_SCORE = 40.0
-    HOLD_CONFIRM_FRAMES = 15   # ~0.5 s at 30 fps before registering a hold
-    VELOCITY_WINDOW = 15       # frames for wrist-velocity rolling average
-    NEW_BEST_FLASH_FRAMES = 60  # ~2 s at 30 fps
-
-    # State constants
-    IDLE = "IDLE"
-    HOLDING = "HOLDING"
-    LOST = "LOST"
+    ENTRY_SCORE = 60.0
+    EXIT_SCORE = 40.0
+    CONFIRM_FRAMES = 12      # ~0.4 s at 30 fps before a hold counts
+    GRACE_FRAMES = 8         # brief dips or lost tracking do not reset it
 
     def __init__(self, fps: float = 30.0) -> None:
-        self._fps = fps
-        self._wrist_x_history: deque = deque(maxlen=self.VELOCITY_WINDOW + 1)
-        self._state: str = self.IDLE
-        self._candidate_frames: int = 0
-        self._hold_start_time: Optional[float] = None
-        self._best_score: float = 0.0
-        self._best_frame: Optional[np.ndarray] = None
-        self._new_best_flash_remaining: int = 0
+        self._fps = max(fps, 1.0)
+        self._holding = False
+        self._candidate = 0
+        self._grace = 0
+        self._frames = 0
+        self._best_frames = 0
 
-    # ------------------------------------------------------------------
-
-    def update(
-        self, bio: BiomechanicsResult, frame: np.ndarray
-    ) -> Tuple[float, float, bool]:
-        """
-        Process one frame.
-
-        Returns:
-            steadiness (0–100), hold_seconds (0 if not holding), is_flashing_new_best
-        """
-        steadiness = self._compute_steadiness(bio)
-        hold_seconds = self._update_hold_timer(bio)
-        is_new_best = self._update_best_frame(bio, frame)
-        if is_new_best:
-            self._new_best_flash_remaining = self.NEW_BEST_FLASH_FRAMES
-        elif self._new_best_flash_remaining > 0:
-            self._new_best_flash_remaining -= 1
-        return steadiness, hold_seconds, self._new_best_flash_remaining > 0
-
-    def best_score(self) -> float:
-        return self._best_score
-
-    def best_frame(self) -> Optional[np.ndarray]:
-        return self._best_frame
-
-    # ------------------------------------------------------------------
-
-    def _compute_steadiness(self, bio: BiomechanicsResult) -> float:
-        if not bio.valid:
-            return 0.0
-        self._wrist_x_history.append(bio.joints.wrist[0])
-        if len(self._wrist_x_history) < 2:
-            return 100.0
-        velocities = [
-            abs(self._wrist_x_history[i] - self._wrist_x_history[i - 1])
-            for i in range(1, len(self._wrist_x_history))
-        ]
-        mean_vel = sum(velocities) / len(velocities)
-        # 0 px/frame → 100%, 10+ px/frame → 0%
-        return float(max(0.0, 100.0 - mean_vel * 10.0))
-
-    def _update_hold_timer(self, bio: BiomechanicsResult) -> float:
+    def update(self, bio: BiomechanicsResult) -> float:
+        """Advance by one frame and return the current hold length in seconds."""
         score = bio.alignment_score if bio.valid else 0.0
-        now = time.monotonic()
 
-        if self._state == self.IDLE:
-            if score >= self.HOLD_ENTRY_SCORE:
-                self._candidate_frames += 1
-                if self._candidate_frames >= self.HOLD_CONFIRM_FRAMES:
-                    self._state = self.HOLDING
-                    self._hold_start_time = now
-                    self._candidate_frames = 0
+        if not self._holding:
+            if score >= self.ENTRY_SCORE:
+                self._candidate += 1
+                if self._candidate >= self.CONFIRM_FRAMES:
+                    self._holding = True
+                    self._frames = self._candidate
+                    self._candidate = 0
+                    self._grace = 0
             else:
-                self._candidate_frames = 0
+                self._candidate = 0
+        else:
+            if score >= self.EXIT_SCORE:
+                self._frames += 1
+                self._grace = 0
+            else:
+                self._grace += 1
+                if self._grace > self.GRACE_FRAMES:
+                    self._best_frames = max(self._best_frames, self._frames)
+                    self._holding = False
+                    self._frames = 0
+                    self._grace = 0
+                else:
+                    self._frames += 1
 
-        elif self._state == self.HOLDING:
-            if score < self.HOLD_EXIT_SCORE:
-                self._state = self.LOST
+        return self._frames / self._fps if self._holding else 0.0
 
-        elif self._state == self.LOST:
-            self._state = self.IDLE
-            self._candidate_frames = 0
-
-        if self._state == self.HOLDING and self._hold_start_time is not None:
-            return now - self._hold_start_time
-        return 0.0
-
-    def _update_best_frame(
-        self, bio: BiomechanicsResult, frame: np.ndarray
-    ) -> bool:
-        if bio.valid and bio.alignment_score > self._best_score:
-            self._best_score = bio.alignment_score
-            self._best_frame = frame.copy()
-            return True
-        return False
+    def best_seconds(self) -> float:
+        return max(self._best_frames, self._frames) / self._fps
 
 
 # ---------------------------------------------------------------------------
@@ -276,23 +301,18 @@ class HandstandAnalyzer:
 
     DEFAULT_MODEL_PATH = "models/pose_landmarker_full.task"
 
-    # Thresholds
+    # Angle thresholds driving the segment colours
     STRAIGHT_THRESHOLD = 170.0
     YELLOW_THRESHOLD = 155.0
-    SHOULDER_CUE_THRESHOLD = 165.0
-    ELBOW_CUE_THRESHOLD = 160.0
-    KNEE_CUE_THRESHOLD = 160.0
-    LEAN_CUE_THRESHOLD = 10.0
-    SHRUG_THRESHOLD = 0.08          # normalised ear-shoulder gap
-    BALANCE_THRESHOLD = 30.0        # px
 
-    # Visual constants
+    # Visual constants, sized for a torso of REFERENCE_TORSO_PX and scaled
+    # from there to match how large the athlete appears in frame.
     FONT = cv2.FONT_HERSHEY_SIMPLEX
-    HUD_W = 340                     # left panel width in px
-    BOTTOM_H = 60                   # bottom strip height in px
+    REFERENCE_TORSO_PX = 190.0
     JOINT_RADIUS = 9
     ARC_RADIUS = 28
     LINE_THICKNESS = 3
+    BADGE_FONT_RATIO = 0.052        # badge type size relative to frame width
 
     # Colours (BGR)
     C_GOOD = (50, 220, 50)
@@ -301,9 +321,6 @@ class HandstandAnalyzer:
     C_PLUMB = (255, 220, 0)
     C_JOINT = (255, 255, 255)
     C_TEXT = (230, 230, 230)
-    C_DIM = (130, 130, 130)
-    C_PANEL = (18, 18, 18)
-    C_NEW_BEST = (0, 210, 255)
 
     def __init__(
         self,
@@ -318,7 +335,7 @@ class HandstandAnalyzer:
         self._height: int = 0
         self._rotate_code: Optional[int] = None
         self._smoother: Optional[PoseSmoother] = None
-        self._tracker: Optional[StabilityTracker] = None
+        self._hold: Optional[HoldTimer] = None
         self._landmarker: Optional[vision.PoseLandmarker] = None
 
     # ------------------------------------------------------------------
@@ -326,18 +343,33 @@ class HandstandAnalyzer:
     # ------------------------------------------------------------------
 
     def run(self) -> None:
-        self._open_video()
-        self._smoother = PoseSmoother(freq=self._fps)
-        self._tracker = StabilityTracker(fps=self._fps)
-
-        landmarker = self._build_landmarker()
+        """Interactive playback in an OpenCV window."""
+        self.prepare()
         try:
-            self._landmarker = landmarker
             self._process_loop()
         finally:
-            landmarker.close()
-            self._cap.release()
+            self.close()
             cv2.destroyAllWindows()
+
+    def prepare(self) -> None:
+        """
+        Open the video and initialise the model, smoother and tracker.
+
+        Separated from `run()` so the export path and `ComparisonAnalyzer`
+        can drive the pipeline frame-by-frame without a display loop.
+        """
+        self._open_video()
+        self._smoother = PoseSmoother(freq=self._fps)
+        self._hold = HoldTimer(fps=self._fps)
+        self._landmarker = self._build_landmarker()
+
+    def close(self) -> None:
+        if self._landmarker is not None:
+            self._landmarker.close()
+            self._landmarker = None
+        if self._cap is not None:
+            self._cap.release()
+            self._cap = None
 
     # ------------------------------------------------------------------
     # Initialisation
@@ -393,57 +425,211 @@ class HandstandAnalyzer:
         return vision.PoseLandmarker.create_from_options(options)
 
     # ------------------------------------------------------------------
+    # Frame-level helpers (shared by playback, export and comparison)
+    # ------------------------------------------------------------------
+
+    def read_frame(self, target_height: int = 0) -> Optional[np.ndarray]:
+        """
+        Read the next frame, apply rotation metadata, and optionally scale it.
+
+        Returns None when the video is exhausted.
+        """
+        ret, frame = self._cap.read()
+        if not ret:
+            return None
+        if self._rotate_code is not None:
+            frame = cv2.rotate(frame, self._rotate_code)
+        if target_height:
+            frame = self.scale_to_height(frame, target_height)
+        return frame
+
+    @staticmethod
+    def scale_to_height(frame: np.ndarray, target_height: int) -> np.ndarray:
+        """Resize preserving aspect ratio. Dimensions are forced even for H.264."""
+        h, w = frame.shape[:2]
+        if target_height <= 0 or h == target_height:
+            return frame
+        scale = target_height / h
+        new_w = max(2, int(round(w * scale)) & ~1)
+        new_h = max(2, target_height & ~1)
+        interp = cv2.INTER_AREA if scale < 1 else cv2.INTER_LINEAR
+        return cv2.resize(frame, (new_w, new_h), interpolation=interp)
+
+    def analyze_frame(self, frame: np.ndarray, ts_counter: int) -> np.ndarray:
+        """Run inference, biomechanics and overlay rendering on one frame."""
+        rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+        mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+        timestamp_ms = int(ts_counter * 1000.0 / self._fps)
+        results = self._landmarker.detect_for_video(mp_image, timestamp_ms)
+
+        if results.pose_landmarks:
+            bio = self._compute_biomechanics(results.pose_landmarks[0], frame.shape)
+        else:
+            bio = BiomechanicsResult(valid=False)
+
+        return self._render_overlay(frame, bio, self._hold.update(bio))
+
+    # ------------------------------------------------------------------
+    # Headless export
+    # ------------------------------------------------------------------
+
+    def export(
+        self,
+        output_path: str,
+        target_height: int = 1080,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_check: Optional[CancelCheck] = None,
+    ) -> str:
+        """
+        Render the full video with overlays burned in and write it to disk.
+
+        Frames are downscaled immediately after reading, so inference,
+        drawing and encoding all run at the target size — going from 4K to
+        1080p is roughly a 4x speedup.
+
+        Returns the path to the written file.
+        Raises ExportCancelled when cancel_check returns True.
+        """
+        self.prepare()
+        tmp_video: Optional[str] = None
+        try:
+            total = max(1, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+
+            first = self.read_frame(target_height)
+            if first is None:
+                raise RuntimeError(f"No readable frames in '{self._video_path}'")
+            out_h, out_w = first.shape[:2]
+            self._cap.set(cv2.CAP_PROP_POS_FRAMES, 0)
+
+            tmp_video = _temp_path(".mp4")
+            writer = cv2.VideoWriter(
+                tmp_video,
+                cv2.VideoWriter_fourcc(*"avc1"),
+                self._fps,
+                (out_w, out_h),
+            )
+            if not writer.isOpened():
+                raise RuntimeError("Could not open a video writer (avc1/H.264)")
+
+            try:
+                idx = 0
+                while True:
+                    if cancel_check and cancel_check():
+                        raise ExportCancelled()
+                    frame = self.read_frame(target_height)
+                    if frame is None:
+                        break
+                    canvas = self.analyze_frame(frame, idx)
+                    writer.write(canvas)
+                    idx += 1
+                    if progress_cb and idx % PROGRESS_INTERVAL == 0:
+                        progress_cb(idx, total, canvas)
+                if progress_cb:
+                    progress_cb(total, total, None)
+            finally:
+                writer.release()
+
+            _mux_audio(
+                tmp_video, self._video_path, output_path,
+                duration=idx / max(self._fps, 1),
+            )
+            tmp_video = None  # owned by output_path / removed by mux
+            return output_path
+        except ExportCancelled:
+            if tmp_video and os.path.exists(tmp_video):
+                try:
+                    os.remove(tmp_video)
+                except OSError:
+                    pass
+            raise
+        finally:
+            self.close()
+
+    # ------------------------------------------------------------------
     # Main loop
     # ------------------------------------------------------------------
 
-    _WIN_NAME = "Handstand Analyzer  [Q quit | F fullscreen]"
+    _WIN_NAME = "Handstand Analyzer  [Q quit | F fullscreen | SPACE pause | , . seek]"
+
+    # Arrow key codes (raw, without & 0xFF masking)
+    _KEY_LEFT  = [63234, 81, 2]    # macOS / Linux / other
+    _KEY_RIGHT = [63235, 83, 3]
 
     def _process_loop(self) -> None:
         cv2.namedWindow(self._WIN_NAME, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(self._WIN_NAME, 540, 960)   # sensible default size
+        cv2.resizeWindow(self._WIN_NAME, 540, 960)
+
+        total_frames = max(1, int(self._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
+        SEEK_FRAMES = int(5 * self._fps)
 
         fullscreen = False
+        paused = False
         frame_idx = 0
+        mp_ts_counter = 0   # always increasing; decoupled from frame_idx for seek safety
+
+        bio = BiomechanicsResult(valid=False)
+        last_canvas: Optional[np.ndarray] = None
 
         while True:
-            ret, frame = self._cap.read()
-            if not ret:
-                break
+            if not paused:
+                ret, frame = self._cap.read()
+                if not ret:
+                    break
 
-            if self._rotate_code is not None:
-                frame = cv2.rotate(frame, self._rotate_code)
+                if self._rotate_code is not None:
+                    frame = cv2.rotate(frame, self._rotate_code)
 
-            rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
-            timestamp_ms = int(frame_idx * 1000.0 / self._fps)
-            results = self._landmarker.detect_for_video(mp_image, timestamp_ms)
-            frame_idx += 1
+                rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+                mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
+                timestamp_ms = int(mp_ts_counter * 1000.0 / self._fps)
+                results = self._landmarker.detect_for_video(mp_image, timestamp_ms)
+                mp_ts_counter += 1
+                frame_idx += 1
 
-            if results.pose_landmarks:
-                bio = self._compute_biomechanics(
-                    results.pose_landmarks[0], frame.shape
+                if results.pose_landmarks:
+                    bio = self._compute_biomechanics(
+                        results.pose_landmarks[0], frame.shape
+                    )
+                else:
+                    bio = BiomechanicsResult(valid=False)
+
+                last_canvas = self._render_overlay(
+                    frame, bio, self._hold.update(bio), paused
                 )
-            else:
-                bio = BiomechanicsResult(valid=False)
 
-            steadiness, hold_secs, is_new_best = self._tracker.update(bio, frame)
-            bio.steadiness = steadiness
+            elif last_canvas is not None:
+                last_canvas = last_canvas.copy()
+                self._draw_pause_indicator(last_canvas)
 
-            output = self._render_overlay(frame, bio, hold_secs, is_new_best)
-            cv2.imshow(self._WIN_NAME, output)
+            if last_canvas is not None:
+                cv2.imshow(self._WIN_NAME, last_canvas)
 
-            key = cv2.waitKey(1) & 0xFF
-            if key == ord("q"):
+            key = cv2.waitKey(30 if paused else 1)
+            key_char = key & 0xFF
+
+            window_closed = (
+                cv2.getWindowProperty(self._WIN_NAME, cv2.WND_PROP_VISIBLE) < 1
+            )
+            if key_char == ord("q") or window_closed:
                 break
-            if key == ord("f"):
+            elif key_char == ord("f"):
                 fullscreen = not fullscreen
-                prop = (
-                    cv2.WINDOW_FULLSCREEN if fullscreen
-                    else cv2.WINDOW_NORMAL
-                )
                 cv2.setWindowProperty(
-                    self._WIN_NAME, cv2.WND_PROP_FULLSCREEN, prop
+                    self._WIN_NAME, cv2.WND_PROP_FULLSCREEN,
+                    cv2.WINDOW_FULLSCREEN if fullscreen else cv2.WINDOW_NORMAL,
                 )
+            elif key_char == ord(" "):
+                paused = not paused
+            elif key_char == ord(",") or key in self._KEY_LEFT:
+                new_pos = max(0, frame_idx - SEEK_FRAMES)
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, new_pos)
+                frame_idx = new_pos
+                paused = False
+            elif key_char == ord(".") or key in self._KEY_RIGHT:
+                new_pos = min(total_frames - 1, frame_idx + SEEK_FRAMES)
+                self._cap.set(cv2.CAP_PROP_POS_FRAMES, new_pos)
+                frame_idx = new_pos
+                paused = False
 
     # ------------------------------------------------------------------
     # Biomechanics engine
@@ -496,6 +682,13 @@ class HandstandAnalyzer:
 
         ankle_deviation = joints.ankle[0] - joints.wrist[0]
 
+        # Image coordinates grow downwards, so an inverted body has the wrist
+        # lowest and the ankle highest. Without this check a person standing
+        # upright scores near-perfect on every angle.
+        inverted = (
+            joints.wrist[1] > joints.shoulder[1] > joints.hip[1] > joints.ankle[1]
+        )
+
         alignment_score = self._compute_alignment_score(
             elbow_angle, shoulder_angle, knee_angle,
             ankle_deviation, body_lean
@@ -510,6 +703,7 @@ class HandstandAnalyzer:
             body_lean=body_lean,
             shoulder_elevation=shoulder_elevation,
             ankle_deviation=ankle_deviation,
+            inverted=inverted,
             alignment_score=alignment_score,
             joints=joints,
             valid=True,
@@ -587,50 +781,6 @@ class HandstandAnalyzer:
         return float(math.degrees(math.acos(cos_t)))
 
     # ------------------------------------------------------------------
-    # Coaching cues — priority-ranked
-    # ------------------------------------------------------------------
-
-    def _get_coaching_cue(self, bio: BiomechanicsResult) -> Tuple[str, Tuple]:
-        """
-        Returns (cue_text, colour) for the highest-priority active issue.
-        Issues are ordered from most to least structurally critical.
-        """
-        checks: List[Tuple[bool, str]] = [
-            (
-                bio.elbow_angle < self.ELBOW_CUE_THRESHOLD,
-                "Lock your elbows!",
-            ),
-            (
-                bio.knee_angle < self.KNEE_CUE_THRESHOLD,
-                "Squeeze your legs straight!",
-            ),
-            (
-                bio.body_lean > self.LEAN_CUE_THRESHOLD,
-                "Body tilting — stack your hips over hands.",
-            ),
-            (
-                bio.shoulder_elevation < self.SHRUG_THRESHOLD,
-                "Stop shrugging — push the floor away!",
-            ),
-            (
-                bio.shoulder_angle < self.SHOULDER_CUE_THRESHOLD,
-                "Open your shoulders more!",
-            ),
-            (
-                bio.ankle_deviation > self.BALANCE_THRESHOLD,
-                "Overbalancing! Push through your fingers.",
-            ),
-            (
-                bio.ankle_deviation < -self.BALANCE_THRESHOLD,
-                "Underbalancing! Shift weight to your palms.",
-            ),
-        ]
-        for condition, cue in checks:
-            if condition:
-                return cue, self.C_BAD
-        return "Perfect alignment!", self.C_GOOD
-
-    # ------------------------------------------------------------------
     # Colour helper
     # ------------------------------------------------------------------
 
@@ -649,30 +799,68 @@ class HandstandAnalyzer:
         self,
         frame: np.ndarray,
         bio: BiomechanicsResult,
-        hold_secs: float,
-        is_new_best: bool,
+        hold_secs: float = 0.0,
+        paused: bool = False,
     ) -> np.ndarray:
-        h, w = frame.shape[:2]
+        """
+        Draw the overlay: a plumb line, the colour-coded skeleton, an angle arc
+        at each joint, and the hold timer once a position is being sustained.
+        """
         canvas = frame.copy()
 
         if not bio.valid:
             self._draw_no_detection(canvas)
         else:
             j = bio.joints
+            s = self._overlay_scale(j)
             self._draw_plumb_line(canvas, int(j.wrist[0]))
-            self._draw_skeleton(canvas, j, bio)
-            self._draw_joints_circles(canvas, j)
+            self._draw_skeleton(canvas, j, bio, s)
+            self._draw_joints_circles(canvas, j, s)
 
-        self._draw_left_panel(canvas, bio)
-        self._draw_bottom_strip(canvas, bio, hold_secs)
+        if hold_secs > 0:
+            self._draw_hold_badge(canvas, hold_secs)
 
-        if is_new_best and bio.valid:
-            self._draw_new_best_flash(canvas, self._tracker.best_score())
-
-        if bio.valid:
-            self._draw_coaching_cue(canvas, bio)
+        if paused:
+            self._draw_pause_indicator(canvas)
 
         return canvas
+
+    def _draw_hold_badge(self, canvas: np.ndarray, hold_secs: float) -> None:
+        """
+        A single rounded pill at the bottom centre, shown only while holding.
+
+        The pill width is reserved for the widest realistic reading so the
+        badge stays put instead of growing as the seconds tick over.
+        """
+        h, w = canvas.shape[:2]
+        font_size = max(13, int(w * self.BADGE_FONT_RATIO))
+
+        badge = text_overlay.render_pill(
+            f"{hold_secs:.1f}s",
+            font_size=font_size,
+            dot_color=(74, 222, 128, 255),
+            min_text_width=int(font_size * 2.6),
+        )
+
+        x = (w - badge.shape[1]) // 2
+        y = h - badge.shape[0] - max(12, int(h * 0.035))
+        text_overlay.blend(canvas, badge, x, y)
+
+    def _overlay_scale(self, j: JointCoords) -> float:
+        """
+        Size the overlay against the athlete rather than the frame.
+
+        Torso length is a stable proxy for how large the body appears, so the
+        skeleton stays proportional whether the clip is 4K or a small
+        comparison panel, and whether the athlete is close or far away.
+        """
+        torso = math.hypot(
+            j.shoulder[0] - j.hip[0],
+            j.shoulder[1] - j.hip[1],
+        )
+        if torso < 1e-6:
+            return 1.0
+        return float(min(2.0, max(0.35, torso / self.REFERENCE_TORSO_PX)))
 
     def _draw_plumb_line(self, canvas: np.ndarray, wrist_x: int) -> None:
         h = canvas.shape[0]
@@ -685,6 +873,7 @@ class HandstandAnalyzer:
         canvas: np.ndarray,
         j: JointCoords,
         bio: BiomechanicsResult,
+        s: float = 1.0,
     ) -> None:
         arm_col = self._quality_color(bio.elbow_angle)
         torso_col = self._quality_color(
@@ -702,23 +891,24 @@ class HandstandAnalyzer:
             (j.hip,      j.knee,     leg_col),
             (j.knee,     j.ankle,    leg_col),
         ]
+        thickness = max(1, round(self.LINE_THICKNESS * s))
         for a, b, col in segments:
             cv2.line(
                 canvas,
                 (int(a[0]), int(a[1])),
                 (int(b[0]), int(b[1])),
-                col, self.LINE_THICKNESS, cv2.LINE_AA,
+                col, thickness, cv2.LINE_AA,
             )
 
         # Angle arcs
         arc_joints = [
-            (j.elbow,    j.wrist,    j.shoulder, bio.elbow_angle,    arm_col),
-            (j.shoulder, j.wrist,    j.hip,      bio.shoulder_angle, torso_col),
-            (j.hip,      j.shoulder, j.ankle,    bio.hip_angle,      torso_col),
-            (j.knee,     j.hip,      j.ankle,    bio.knee_angle,     leg_col),
+            (j.elbow,    j.wrist,    j.shoulder, arm_col),
+            (j.shoulder, j.wrist,    j.hip,      torso_col),
+            (j.hip,      j.shoulder, j.ankle,    torso_col),
+            (j.knee,     j.hip,      j.ankle,    leg_col),
         ]
-        for vertex, a, b, angle, col in arc_joints:
-            self._draw_angle_arc(canvas, vertex, a, b, angle, col)
+        for vertex, a, b, col in arc_joints:
+            self._draw_angle_arc(canvas, vertex, a, b, col, s)
 
     def _draw_angle_arc(
         self,
@@ -726,8 +916,8 @@ class HandstandAnalyzer:
         vertex: Tuple[float, float],
         a: Tuple[float, float],
         b: Tuple[float, float],
-        angle: float,
         color: Tuple[int, int, int],
+        s: float = 1.0,
     ) -> None:
         """Draw a small arc at `vertex` sweeping the interior angle between a and b."""
         vx, vy = int(vertex[0]), int(vertex[1])
@@ -746,20 +936,23 @@ class HandstandAnalyzer:
         if end - start > 180:
             start, end = end, start + 360
 
+        radius = max(5, round(self.ARC_RADIUS * s))
         cv2.ellipse(
             canvas,
             (vx, vy),
-            (self.ARC_RADIUS, self.ARC_RADIUS),
+            (radius, radius),
             0,
             -end, -start,
-            color, 2, cv2.LINE_AA,
+            color, max(1, round(2 * s)), cv2.LINE_AA,
         )
 
     def _draw_joints_circles(
         self,
         canvas: np.ndarray,
         joints: JointCoords,
+        s: float = 1.0,
     ) -> None:
+        radius = max(2, round(self.JOINT_RADIUS * s))
         for coord in (
             joints.wrist, joints.elbow, joints.shoulder,
             joints.hip, joints.knee, joints.ankle,
@@ -767,257 +960,23 @@ class HandstandAnalyzer:
             cv2.circle(
                 canvas,
                 (int(coord[0]), int(coord[1])),
-                self.JOINT_RADIUS,
+                radius,
                 self.C_JOINT,
                 -1,
                 cv2.LINE_AA,
             )
 
-    # --- Left HUD panel with metric bars ---
+    # --- Pause indicator ---
 
-    def _draw_left_panel(
-        self,
-        canvas: np.ndarray,
-        bio: BiomechanicsResult,
-    ) -> None:
-        h = canvas.shape[0]
-        overlay = canvas.copy()
-        cv2.rectangle(overlay, (0, 0), (self.HUD_W, h - self.BOTTOM_H),
-                      self.C_PANEL, -1)
-        cv2.addWeighted(overlay, 0.60, canvas, 0.40, 0, canvas)
-
-        if not bio.valid:
-            cv2.putText(
-                canvas, "No detection", (12, 36),
-                self.FONT, 0.6, self.C_DIM, 1, cv2.LINE_AA,
-            )
-            return
-
-        pad = 14
-        row_h = 38
-        bar_w = 100
-        bar_h = 10
-        label_x = pad
-        val_x = 130
-        bar_x = 210
-
-        def metric_color_angle(v: float) -> Tuple[int, int, int]:
-            return self._quality_color(v)
-
-        def metric_color_generic(
-            v: float, lo: float, hi: float
-        ) -> Tuple[int, int, int]:
-            if v <= lo:
-                return self.C_GOOD
-            if v <= hi:
-                return self.C_WARN
-            return self.C_BAD
-
-        def draw_row(
-            idx: int,
-            label: str,
-            value_str: str,
-            fill_frac: float,
-            col: Tuple[int, int, int],
-        ) -> None:
-            y = pad + idx * row_h + row_h
-            cv2.putText(canvas, label, (label_x, y),
-                        self.FONT, 0.52, self.C_DIM, 1, cv2.LINE_AA)
-            cv2.putText(canvas, value_str, (val_x, y),
-                        self.FONT, 0.55, col, 1, cv2.LINE_AA)
-            # empty bar track
-            cv2.rectangle(canvas,
-                          (bar_x, y - bar_h),
-                          (bar_x + bar_w, y),
-                          (50, 50, 50), -1)
-            # filled portion
-            filled = max(2, int(bar_w * max(0.0, min(1.0, fill_frac))))
-            cv2.rectangle(canvas,
-                          (bar_x, y - bar_h),
-                          (bar_x + filled, y),
-                          col, -1)
-
-        rows = [
-            (
-                "Side",
-                bio.active_side,
-                1.0,
-                self.C_TEXT,
-            ),
-            (
-                "Elbow",
-                f"{bio.elbow_angle:.1f}deg",
-                bio.elbow_angle / 180.0,
-                metric_color_angle(bio.elbow_angle),
-            ),
-            (
-                "Shoulder",
-                f"{bio.shoulder_angle:.1f}deg",
-                bio.shoulder_angle / 180.0,
-                metric_color_angle(bio.shoulder_angle),
-            ),
-            (
-                "Hip",
-                f"{bio.hip_angle:.1f}deg",
-                bio.hip_angle / 180.0,
-                metric_color_angle(bio.hip_angle),
-            ),
-            (
-                "Knee",
-                f"{bio.knee_angle:.1f}deg",
-                bio.knee_angle / 180.0,
-                metric_color_angle(bio.knee_angle),
-            ),
-            (
-                "Body lean",
-                f"{bio.body_lean:.1f}deg",
-                max(0.0, 1.0 - bio.body_lean / 20.0),
-                metric_color_generic(bio.body_lean, 5.0, 10.0),
-            ),
-            (
-                "Ankle dev",
-                f"{bio.ankle_deviation:+.0f}px",
-                max(0.0, 1.0 - abs(bio.ankle_deviation) / 60.0),
-                metric_color_generic(
-                    abs(bio.ankle_deviation), 15.0, self.BALANCE_THRESHOLD
-                ),
-            ),
-        ]
-
-        for i, (label, val_str, frac, col) in enumerate(rows):
-            draw_row(i, label, val_str, frac, col)
-
-        # Best score in corner of panel
-        best = self._tracker.best_score() if self._tracker else 0.0
-        cv2.putText(
-            canvas,
-            f"Best: {best:.0f}",
-            (pad, h - self.BOTTOM_H - 12),
-            self.FONT, 0.5, self.C_DIM, 1, cv2.LINE_AA,
-        )
-
-    # --- Bottom strip ---
-
-    def _draw_bottom_strip(
-        self,
-        canvas: np.ndarray,
-        bio: BiomechanicsResult,
-        hold_secs: float,
-    ) -> None:
+    def _draw_pause_indicator(self, canvas: np.ndarray) -> None:
+        """Draw two vertical bars (classic pause symbol) in the top-right corner."""
         h, w = canvas.shape[:2]
-        y0 = h - self.BOTTOM_H
-
-        overlay = canvas.copy()
-        cv2.rectangle(overlay, (0, y0), (w, h), (10, 10, 10), -1)
-        cv2.addWeighted(overlay, 0.70, canvas, 0.30, 0, canvas)
-
-        cv2.line(canvas, (0, y0), (w, y0), (60, 60, 60), 1)
-
-        mid_y = y0 + self.BOTTOM_H // 2 + 6
-
-        # --- Left third: steadiness bar ---
-        bar_left = 14
-        bar_right = w // 3 - 14
-        bar_mid_y = y0 + self.BOTTOM_H // 2
-
-        cv2.putText(canvas, "Steady", (bar_left, y0 + 16),
-                    self.FONT, 0.42, self.C_DIM, 1, cv2.LINE_AA)
-
-        steady = bio.steadiness if bio.valid else 0.0
-        s_col = (
-            self.C_GOOD if steady >= 70 else
-            self.C_WARN if steady >= 40 else
-            self.C_BAD
-        )
-        track_h = 12
-        cv2.rectangle(canvas,
-                      (bar_left, bar_mid_y - track_h // 2),
-                      (bar_right, bar_mid_y + track_h // 2),
-                      (50, 50, 50), -1)
-        filled = max(2, int((bar_right - bar_left) * steady / 100.0))
-        cv2.rectangle(canvas,
-                      (bar_left, bar_mid_y - track_h // 2),
-                      (bar_left + filled, bar_mid_y + track_h // 2),
-                      s_col, -1)
-        cv2.putText(canvas, f"{steady:.0f}%",
-                    (bar_right + 6, bar_mid_y + 5),
-                    self.FONT, 0.46, s_col, 1, cv2.LINE_AA)
-
-        # --- Centre: hold timer ---
-        if hold_secs > 0:
-            hold_str = f"Hold  {hold_secs:.1f}s"
-            hold_col = self.C_GOOD
-        else:
-            hold_str = "Hold  --"
-            hold_col = self.C_DIM
-        (tw, _), _ = cv2.getTextSize(hold_str, self.FONT, 0.70, 2)
-        cv2.putText(canvas, hold_str,
-                    ((w - tw) // 2, mid_y),
-                    self.FONT, 0.70, hold_col, 2, cv2.LINE_AA)
-
-        # --- Right third: alignment score ---
-        score = bio.alignment_score if bio.valid else 0.0
-        score_str = f"{score:.0f}"
-        score_col = (
-            self.C_GOOD if score >= 80 else
-            self.C_WARN if score >= 55 else
-            self.C_BAD
-        )
-        (sw, _), _ = cv2.getTextSize(score_str, self.FONT, 1.4, 3)
-        sx = w - 14 - sw
-        cv2.putText(canvas, score_str, (sx, mid_y + 6),
-                    self.FONT, 1.4, score_col, 3, cv2.LINE_AA)
-        cv2.putText(canvas, "Score",
-                    (sx, y0 + 16),
-                    self.FONT, 0.42, self.C_DIM, 1, cv2.LINE_AA)
-
-    # --- Coaching cue (bottom of video area) ---
-
-    def _draw_coaching_cue(
-        self,
-        canvas: np.ndarray,
-        bio: BiomechanicsResult,
-    ) -> None:
-        h, w = canvas.shape[:2]
-        cue, color = self._get_coaching_cue(bio)
-
-        (tw, th), _ = cv2.getTextSize(cue, self.FONT, 0.65, 2)
-        x = (w - tw) // 2
-        y = h - self.BOTTOM_H - 16
-
-        cv2.putText(canvas, cue, (x + 2, y + 2),
-                    self.FONT, 0.65, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(canvas, cue, (x, y),
-                    self.FONT, 0.65, color, 2, cv2.LINE_AA)
-
-    # --- New best flash badge ---
-
-    def _draw_new_best_flash(
-        self,
-        canvas: np.ndarray,
-        score: float,
-    ) -> None:
-        h, w = canvas.shape[:2]
-        text = f"NEW BEST  {score:.0f}"
-        (tw, th), _ = cv2.getTextSize(text, self.FONT, 1.1, 3)
-        x = (w - tw) // 2
-        y = h // 2 + th // 2
-
-        # Translucent backing pill
-        pad = 18
-        overlay = canvas.copy()
-        cv2.rectangle(
-            overlay,
-            (x - pad, y - th - pad),
-            (x + tw + pad, y + pad),
-            (0, 0, 0), -1,
-        )
-        cv2.addWeighted(overlay, 0.65, canvas, 0.35, 0, canvas)
-
-        cv2.putText(canvas, text, (x + 2, y + 2),
-                    self.FONT, 1.1, (0, 0, 0), 4, cv2.LINE_AA)
-        cv2.putText(canvas, text, (x, y),
-                    self.FONT, 1.1, self.C_NEW_BEST, 3, cv2.LINE_AA)
+        bar_w, bar_h, gap = 8, 28, 6
+        x = w - 20
+        y = 16
+        for bx in (x - bar_w - gap // 2, x + gap // 2):
+            cv2.rectangle(canvas, (bx, y), (bx + bar_w, y + bar_h),
+                          self.C_TEXT, -1, cv2.LINE_AA)
 
     # --- No-detection fallback ---
 
@@ -1026,34 +985,263 @@ class HandstandAnalyzer:
         msg = "No pose detected"
         (tw, _), _ = cv2.getTextSize(msg, self.FONT, 0.65, 2)
         cv2.putText(
-            canvas, msg,
-            ((w - tw) // 2, (h - self.BOTTOM_H) // 2),
+            canvas, msg, ((w - tw) // 2, h // 2),
             self.FONT, 0.65, self.C_BAD, 2, cv2.LINE_AA,
         )
+
+
+# ---------------------------------------------------------------------------
+# Comparison Analyzer — two videos stacked into one 9:16 portrait frame
+# ---------------------------------------------------------------------------
+
+class ComparisonAnalyzer:
+    """
+    Runs two independent analysis pipelines and stacks their output
+    vertically into a single 9:16 portrait video, ready for Instagram.
+
+    Each video keeps its own landmarker, smoother and stability tracker, so
+    the two analyses never influence one another.
+    """
+
+    WIN_NAME = "Comparison  [Q quit | F fullscreen]"
+    ASPECT_W, ASPECT_H = 9, 16
+
+    def __init__(
+        self,
+        path_a: str,
+        path_b: str,
+        model_path: str = HandstandAnalyzer.DEFAULT_MODEL_PATH,
+    ) -> None:
+        self._a = HandstandAnalyzer(path_a, model_path)
+        self._b = HandstandAnalyzer(path_b, model_path)
+        self._audio_source = path_a
+
+    # ------------------------------------------------------------------
+
+    def export(
+        self,
+        output_path: str,
+        target_height: int = 1920,
+        progress_cb: Optional[ProgressCallback] = None,
+        cancel_check: Optional[CancelCheck] = None,
+    ) -> str:
+        """Render both videos stacked and write a 9:16 portrait file."""
+        self._a.prepare()
+        self._b.prepare()
+        tmp_video: Optional[str] = None
+        try:
+            out_h = max(2, target_height & ~1)
+            out_w = max(2, int(out_h * self.ASPECT_W / self.ASPECT_H) & ~1)
+            panel_h = out_h // 2
+
+            total = max(
+                int(self._a._cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+                int(self._b._cap.get(cv2.CAP_PROP_FRAME_COUNT)),
+                1,
+            )
+
+            tmp_video = _temp_path(".mp4")
+            writer = cv2.VideoWriter(
+                tmp_video,
+                cv2.VideoWriter_fourcc(*"avc1"),
+                self._a._fps,
+                (out_w, out_h),
+            )
+            if not writer.isOpened():
+                raise RuntimeError("Could not open a video writer (avc1/H.264)")
+
+            try:
+                idx = 0
+                last_a: Optional[np.ndarray] = None
+                last_b: Optional[np.ndarray] = None
+
+                while True:
+                    if cancel_check and cancel_check():
+                        raise ExportCancelled()
+                    frame_a = self._a.read_frame(panel_h)
+                    frame_b = self._b.read_frame(panel_h)
+                    if frame_a is None and frame_b is None:
+                        break
+
+                    # A finished video freezes on its final rendered frame
+                    if frame_a is not None:
+                        last_a = self._a.analyze_frame(frame_a, idx)
+                    if frame_b is not None:
+                        last_b = self._b.analyze_frame(frame_b, idx)
+
+                    canvas = self._stack(
+                        last_a, last_b, out_w, panel_h
+                    )
+                    writer.write(canvas)
+                    idx += 1
+                    if progress_cb and idx % PROGRESS_INTERVAL == 0:
+                        progress_cb(idx, total, canvas)
+
+                if progress_cb:
+                    progress_cb(total, total, None)
+            finally:
+                writer.release()
+
+            _mux_audio(
+                tmp_video, self._audio_source, output_path,
+                duration=idx / max(self._a._fps, 1),
+            )
+            tmp_video = None
+            return output_path
+        except ExportCancelled:
+            if tmp_video and os.path.exists(tmp_video):
+                try:
+                    os.remove(tmp_video)
+                except OSError:
+                    pass
+            raise
+        finally:
+            self._a.close()
+            self._b.close()
+
+    # ------------------------------------------------------------------
+
+    def _stack(
+        self,
+        canvas_a: Optional[np.ndarray],
+        canvas_b: Optional[np.ndarray],
+        out_w: int,
+        panel_h: int,
+    ) -> np.ndarray:
+        top = self._fit_panel(canvas_a, out_w, panel_h)
+        bottom = self._fit_panel(canvas_b, out_w, panel_h)
+        stacked = np.vstack([top, bottom])
+        cv2.line(stacked, (0, panel_h), (out_w, panel_h), (255, 255, 255), 1)
+        return stacked
+
+    @staticmethod
+    def _fit_panel(
+        canvas: Optional[np.ndarray],
+        box_w: int,
+        box_h: int,
+    ) -> np.ndarray:
+        """Letterbox a panel into an exact box without stretching it."""
+        panel = np.zeros((box_h, box_w, 3), dtype=np.uint8)
+        if canvas is None:
+            return panel
+
+        h, w = canvas.shape[:2]
+        scale = min(box_w / w, box_h / h)
+        new_w = max(1, int(w * scale))
+        new_h = max(1, int(h * scale))
+        resized = cv2.resize(canvas, (new_w, new_h), interpolation=cv2.INTER_AREA)
+
+        x = (box_w - new_w) // 2
+        y = (box_h - new_h) // 2
+        panel[y:y + new_h, x:x + new_w] = resized
+        return panel
+
+    # ------------------------------------------------------------------
+
+    def run(self, target_height: int = 1280) -> None:
+        """Interactive side-by-side playback in an OpenCV window."""
+        self._a.prepare()
+        self._b.prepare()
+        try:
+            out_h = max(2, target_height & ~1)
+            out_w = max(2, int(out_h * self.ASPECT_W / self.ASPECT_H) & ~1)
+            panel_h = out_h // 2
+
+            cv2.namedWindow(self.WIN_NAME, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(self.WIN_NAME, out_w // 2, out_h // 2)
+
+            idx = 0
+            last_a = last_b = None
+            while True:
+                frame_a = self._a.read_frame(panel_h)
+                frame_b = self._b.read_frame(panel_h)
+                if frame_a is None and frame_b is None:
+                    break
+                if frame_a is not None:
+                    last_a = self._a.analyze_frame(frame_a, idx)
+                if frame_b is not None:
+                    last_b = self._b.analyze_frame(frame_b, idx)
+
+                cv2.imshow(self.WIN_NAME, self._stack(last_a, last_b, out_w, panel_h))
+                idx += 1
+
+                if cv2.waitKey(1) & 0xFF == ord("q"):
+                    break
+                if cv2.getWindowProperty(self.WIN_NAME, cv2.WND_PROP_VISIBLE) < 1:
+                    break
+        finally:
+            self._a.close()
+            self._b.close()
+            cv2.destroyAllWindows()
 
 
 # ---------------------------------------------------------------------------
 # Entry point
 # ---------------------------------------------------------------------------
 
-if __name__ == "__main__":
-    # -----------------------------------------------------------------------
-    # Set the path to your handstand video file here.
-    # Supported formats: .mp4, .mov, .avi, .mkv
-    #
-    # Controls:
-    #   Q  — quit the playback window
-    #   F  — toggle fullscreen
-    # -----------------------------------------------------------------------
-    video_path = "handstand_videos/handstand.MOV"
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        description="Handstand pose analyzer — biomechanical video feedback.",
+        epilog=(
+            "Playback controls: Q quit | F fullscreen | SPACE pause | , . seek"
+        ),
+    )
+    parser.add_argument(
+        "videos", nargs="+", metavar="VIDEO",
+        help="One video to analyze, or two to compare side-by-side",
+    )
+    parser.add_argument(
+        "-o", "--output", metavar="PATH",
+        help="Export to this file instead of opening a playback window",
+    )
+    parser.add_argument(
+        "--height", type=int, default=1080, metavar="PX",
+        help="Output height in pixels (default: 1080; comparison uses 1920)",
+    )
+    args = parser.parse_args()
+
+    if len(args.videos) > 2:
+        parser.error("provide at most two videos")
+
+    for path in args.videos:
+        if not os.path.isfile(path):
+            print(f"[ERROR] Video not found: '{path}'", file=sys.stderr)
+            return 1
+
+    compare = len(args.videos) == 2
 
     try:
-        analyzer = HandstandAnalyzer(video_path)
-        analyzer.run()
+        if args.output:
+            def report(current: int, total: int, _frame) -> None:
+                pct = 100.0 * current / max(total, 1)
+                print(f"\r  {pct:5.1f}%  ({current}/{total})", end="", flush=True)
+
+            if compare:
+                height = args.height if args.height != 1080 else 1920
+                analyzer = ComparisonAnalyzer(args.videos[0], args.videos[1])
+            else:
+                height = args.height
+                analyzer = HandstandAnalyzer(args.videos[0])
+
+            print(f"Exporting to {args.output} at {height}px...")
+            if not ffmpeg_available():
+                print("[WARN] ffmpeg not found — export will have no audio.")
+            analyzer.export(args.output, height, report)
+            print(f"\nDone: {args.output}")
+        else:
+            if compare:
+                ComparisonAnalyzer(args.videos[0], args.videos[1]).run()
+            else:
+                HandstandAnalyzer(args.videos[0]).run()
     except FileNotFoundError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
-        sys.exit(1)
+        return 1
     except KeyboardInterrupt:
         print("\n[INFO] Interrupted by user.")
         cv2.destroyAllWindows()
-        sys.exit(0)
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -220,6 +220,14 @@ __marimo__/
 # Project-specific
 handstand_videos/
 models/
+uploads/
+outputs/
+
+# Frontend
+web/node_modules/
+web/dist/
+web/.vite/
+*.local
 
 # macOS
 .DS_Store
