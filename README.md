@@ -1,193 +1,163 @@
 # Calisthenics Pose Engine
 
-Biomechanical analysis of handstand videos using MediaPipe Pose. Tracks joints
-frame-by-frame, smooths them with a One-Euro Filter, and draws a colour-coded
-skeleton onto the video: each segment turns green, amber or red based on the
-joint angles, so you see the errors instead of reading numbers.
+Local biomechanical analysis for handstand video. MediaPipe Pose tracks the athlete frame by frame; a One-Euro Filter stabilizes the landmarks; the engine burns a colour-coded skeleton and plumb line into the export so alignment faults are visible without HUD clutter.
 
-Use it two ways:
-
-- **Web app** — drag in a video, watch the analysis render live, download the result
-- **CLI** — play back in a window, or export straight to a file
+Runs entirely on your machine — web UI on localhost, or a CLI for playback and headless export.
 
 ---
 
-## Features
+## Capabilities
 
-- **Colour-coded skeleton** — every segment is tinted by its joint angle, so mistakes are visible at a glance
-- **Angle arcs** — an arc at each joint showing the interior angle being measured
-- **Plumb line** — a vertical reference from the wrist to check balance and stacking
-- **Body-relative sizing** — the overlay scales with the athlete, so it looks right in 4K and in a small comparison panel alike
-- **One-Euro Filter** — adaptive low-latency smoothing that removes tracking jitter without adding lag
-- **Occlusion-aware side selection** — binds to the more visible side of the body each frame
-- **Comparison mode** — two clips stacked into one 9:16 portrait video, sized for Reels and TikTok
-- **Live preview** — see frames render while the job is still processing
+| Area | Detail |
+|------|--------|
+| Overlay | Per-segment colour from joint angle (green / amber / red), angle arcs, wrist plumb line |
+| Tracking | Occlusion-aware left/right selection, body-relative overlay scale |
+| Modes | Single-clip analysis; dual-clip comparison stacked to 9:16 |
+| Interface | React web app with live preview, cancel, download to `~/Downloads` |
+| CLI | Interactive OpenCV playback or file export |
 
-The overlay is deliberately free of text, panels and score readouts — the
-segment colours carry the feedback.
+The burned-in overlay is intentionally minimal: no metric panels, scores, or coaching text. Segment colour is the feedback.
 
 ---
 
-## Project Structure
+## Quick start
 
-```
-calisthenics-pose-engine/
-├── handstand_analyzer.py   # analysis engine, rendering, CLI
-├── server/
-│   ├── main.py             # FastAPI routes
-│   └── jobs.py             # background worker + job store
-├── web/                    # React + Vite + Tailwind frontend
-├── models/                 # pose model bundle (downloaded, gitignored)
-├── uploads/                # transient uploads (gitignored)
-├── uploads/                # transient uploads + scratch results (gitignored)
-├── requirements.txt
-└── run.sh                  # starts API + web UI together
-```
-
----
-
-## Setup
-
-### 1. Python environment
+**Requirements:** Python 3.11+, Node.js 20+, ffmpeg (optional, for audio on exports)
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate       # macOS / Linux
-# .venv\Scripts\activate        # Windows
+source .venv/bin/activate          # Windows: .venv\Scripts\activate
 pip install -r requirements.txt
-```
 
-### 2. Pose model (one-time, ~9 MB)
-
-MediaPipe 0.10.30+ uses the Tasks API, which needs a model bundle:
-
-```bash
 mkdir -p models
 curl -sSL -o models/pose_landmarker_full.task \
   https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
-```
 
-### 3. ffmpeg
+brew install ffmpeg                # optional — macOS
+# sudo apt install ffmpeg          # optional — Debian / Ubuntu
 
-Keeps the original audio on exports. Without it everything still works, exports
-are just silent — the web app shows a note when it is missing.
-
-```bash
-brew install ffmpeg        # macOS
-# sudo apt install ffmpeg  # Debian / Ubuntu
-```
-
-In comparison mode the audio is taken from the first clip, and the export is
-capped at the rendered video length so the longer clip is never truncated.
-
----
-
-## Running the web app
-
-```bash
 ./run.sh
 ```
 
-This downloads the model if missing, installs frontend dependencies on first
-run, and starts both servers:
+| Service | URL |
+|---------|-----|
+| Web app | http://localhost:5173 |
+| API | http://127.0.0.1:8000 |
 
-- App → <http://localhost:5173>
-- API → <http://127.0.0.1:8000>
+`run.sh` creates the model directory if needed, installs frontend dependencies on first run, and starts both processes. Stop with Ctrl-C.
 
-To run the pieces separately:
+Manual start:
 
 ```bash
-uvicorn server.main:app --reload --port 8000    # terminal 1
-cd web && npm install && npm run dev            # terminal 2
+uvicorn server.main:app --reload --port 8000   # terminal 1
+cd web && npm install && npm run dev           # terminal 2
 ```
 
 ---
 
-## Running the CLI
+## Web app
+
+1. Choose **Single** or **Compare**.
+2. Drop a video (or two). Resolution presets: 720p for speed, 1080p for quality.
+3. **Analyze** — live frames stream while the job runs; **Stop** cancels mid-run.
+4. Preview the result, then **Download video** — file is written to your system Downloads folder (`~/Downloads` on macOS).
+
+Supported inputs: `.mp4`, `.mov`, `.avi`, `.mkv`, `.m4v`, `.webm`.
+
+---
+
+## CLI
 
 ```bash
-# Interactive playback
-python handstand_analyzer.py handstand_videos/handstand.MOV
+# Playback window
+python handstand_analyzer.py path/to/clip.MOV
 
-# Export a single video with the overlay burned in
-python handstand_analyzer.py handstand_videos/handstand.MOV -o out.mp4
+# Export with overlay
+python handstand_analyzer.py path/to/clip.MOV -o out.mp4
 
-# Compare two clips, stacked into one 9:16 portrait video
+# Side-by-side comparison (9:16)
 python handstand_analyzer.py before.MOV after.MOV -o compare.mp4
 
-# Pick an output height (default 1080, comparison defaults to 1920)
+# Output height (default 1080; comparison defaults to 1920)
 python handstand_analyzer.py clip.MOV -o out.mp4 --height 720
 ```
-
-### Playback controls
 
 | Key | Action |
 |-----|--------|
 | `Q` | Quit |
-| `F` | Toggle fullscreen |
+| `F` | Fullscreen |
 | `SPACE` | Pause / resume |
-| `.` / `,` | Seek forward / backward |
+| `.` / `,` | Seek forward / back |
 
 ---
 
-## Reading the overlay
+## Overlay reference
 
-| Segment | Coloured by |
-|---------|-------------|
-| **Wrist → Elbow → Shoulder** | Elbow angle |
-| **Shoulder → Hip** | Shoulder angle and body lean, whichever is worse |
-| **Hip → Knee → Ankle** | Knee and hip angle, whichever is worse |
+| Segment | Driven by |
+|---------|-----------|
+| Wrist → Elbow → Shoulder | Elbow angle |
+| Shoulder → Hip | Worse of shoulder angle and body lean |
+| Hip → Knee → Ankle | Worse of knee and hip angle |
 
-| Colour | Meaning |
-|--------|---------|
-| Green | 170° or straighter |
-| Amber | 155–170°, starting to buckle |
-| Red | Below 155° |
+| Colour | Threshold |
+|--------|-----------|
+| Green | ≥ 170° |
+| Amber | 155–170° |
+| Red | < 155° |
 
-Leg segments take the worse of knee and hip angle, so a pike shows up even with
-straight knees. The vertical line runs through the wrist: the further your hips
-and ankles sit from it, the more you are over- or underbalancing.
+A piked hip turns the leg segments amber/red even when the knee is straight. The cyan vertical is the wrist plumb line — deviation of hip and ankle from that line indicates over- or underbalance.
 
 ---
 
-## API
+## Repository layout
 
-| Method | Endpoint | Purpose |
-|--------|----------|---------|
-| `GET` | `/api/health` | Service status and whether ffmpeg is available |
-| `POST` | `/api/analyze` | Upload video(s), start a job. Fields: `files`, `mode`, `target_height` |
-| `GET` | `/api/jobs` | List all jobs |
-| `GET` | `/api/jobs/{id}` | Job status, progress and ETA |
-| `GET` | `/api/jobs/{id}/frame` | Latest rendered frame as JPEG (live preview) |
-| `GET` | `/api/jobs/{id}/download` | Finished MP4 |
-
-`mode` is `single` or `compare`. Valid `target_height` values are
-`0, 720, 1080, 1920` for single mode (0 keeps the source resolution) and
-`1280, 1920, 2560` for compare mode, where the value is the height of the whole
-stacked canvas.
-
----
-
-## Performance
-
-Processing runs at roughly 55 fps at 480p and 15–20 fps at 1080p on Apple
-Silicon, so a one-minute 30 fps clip takes about two minutes at 1080p. Frames
-are downscaled before inference, so exporting at 1080p instead of 4K is close to
-a 4x speedup.
+```
+calisthenics-pose-engine/
+├── handstand_analyzer.py   # Pose engine, rendering, CLI
+├── text_overlay.py         # Optional Pillow typography helpers
+├── server/
+│   ├── main.py             # FastAPI application
+│   └── jobs.py             # Background jobs, cancel, scratch storage
+├── web/                    # React + Vite + Tailwind UI
+├── models/                 # PoseLandmarker .task (gitignored)
+├── uploads/                # Transient uploads / results (gitignored)
+├── requirements.txt
+└── run.sh
+```
 
 ---
 
-## Dependencies
+## HTTP API
 
-| Package | Purpose |
-|---------|---------|
-| `opencv-python` | Video I/O and rendering |
-| `mediapipe` | Pose landmark detection (Tasks API) |
-| `numpy` | Vector math |
-| `fastapi` / `uvicorn` | Web API |
-| `python-multipart` | File upload parsing |
+| Method | Path | Description |
+|--------|------|-------------|
+| `GET` | `/api/health` | Liveness; reports ffmpeg availability |
+| `POST` | `/api/analyze` | Start a job (`files`, `mode`, `target_height`) |
+| `GET` | `/api/jobs` | List jobs |
+| `GET` | `/api/jobs/{id}` | Status, progress, ETA |
+| `POST` | `/api/jobs/{id}/cancel` | Request cancellation |
+| `GET` | `/api/jobs/{id}/frame` | Latest preview JPEG |
+| `GET` | `/api/jobs/{id}/download` | Stream result; `?save=1` also copies to Downloads |
 
-> **Note:** NumPy is pinned below 2.0 due to a known incompatibility with MediaPipe.
->
-> **Note:** MediaPipe 0.10.30+ removed the legacy `mp.solutions.pose` API, so the
-> engine uses the `PoseLandmarker` Tasks API and needs the `.task` model file.
+`mode`: `single` \| `compare`  
+`target_height`: single `{0, 720, 1080, 1920}` (`0` = source resolution); compare `{1280, 1920, 2560}` (full stacked canvas height).
+
+In compare mode, audio is taken from the first clip; mux duration follows the rendered video so the longer clip is not truncated.
+
+---
+
+## Performance notes
+
+On Apple Silicon, expect roughly 15–20 analyzed frames per second at 1080p and ~55 at 480p. A one-minute 30 fps clip is on the order of two minutes at 1080p. Frames are downscaled before inference, so exporting at 1080p instead of 4K is close to a 4× reduction in work.
+
+---
+
+## Stack
+
+| Layer | Packages |
+|-------|----------|
+| Vision | MediaPipe Pose Landmarker (Tasks API), OpenCV, NumPy |
+| API | FastAPI, Uvicorn, python-multipart |
+| UI | React, Vite, Tailwind CSS, Framer Motion |
+
+NumPy is pinned below 2.0 for MediaPipe compatibility. MediaPipe 0.10.30+ requires the Tasks API and the `.task` model file under `models/`.
