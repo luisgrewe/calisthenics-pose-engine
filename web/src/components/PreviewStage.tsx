@@ -109,7 +109,7 @@ export function PreviewStage({
           className="flex flex-wrap items-center gap-3"
         >
           <a
-            href={downloadUrl(job.id)}
+            href={downloadUrl(job.id, true)}
             download
             className="group inline-flex items-center gap-2 rounded-xl bg-accent px-4 py-2.5 text-sm font-semibold text-ink-950 transition-all hover:bg-accent-dim active:scale-[0.98]"
           >

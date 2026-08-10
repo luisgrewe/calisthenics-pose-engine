@@ -39,7 +39,7 @@ calisthenics-pose-engine/
 ├── web/                    # React + Vite + Tailwind frontend
 ├── models/                 # pose model bundle (downloaded, gitignored)
 ├── uploads/                # transient uploads (gitignored)
-├── outputs/                # rendered videos (gitignored)
+├── uploads/                # transient uploads + scratch results (gitignored)
 ├── requirements.txt
 └── run.sh                  # starts API + web UI together
 ```

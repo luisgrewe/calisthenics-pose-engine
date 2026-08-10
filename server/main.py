@@ -155,7 +155,14 @@ def get_live_frame(job_id: str) -> Response:
 
 
 @app.get("/api/jobs/{job_id}/download")
-def download(job_id: str) -> FileResponse:
+def download(job_id: str, save: bool = False) -> FileResponse:
+    """
+    Stream the finished video.
+
+    With `save=1` the file is also copied into the user's Downloads folder
+    (e.g. ~/Downloads on macOS) under a friendly name, then served from there.
+    Without it, the response is for in-browser preview only.
+    """
     job = jobs.store.get(job_id)
     if job is None:
         raise HTTPException(404, "job not found")
@@ -165,8 +172,22 @@ def download(job_id: str) -> FileResponse:
         raise HTTPException(410, "output file is no longer available")
 
     suffix = "comparison" if job.mode == "compare" else "analysis"
+    filename = f"handstand_{suffix}_{job.id}.mp4"
+
+    if save:
+        dest = os.path.join(jobs.DOWNLOADS_DIR, filename)
+        if not os.path.exists(dest):
+            shutil.copy2(job.output_path, dest)
+        return FileResponse(
+            dest,
+            media_type="video/mp4",
+            filename=filename,
+            content_disposition_type="attachment",
+        )
+
     return FileResponse(
         job.output_path,
         media_type="video/mp4",
-        filename=f"handstand_{suffix}_{job.id}.mp4",
+        filename=filename,
+        content_disposition_type="inline",
     )

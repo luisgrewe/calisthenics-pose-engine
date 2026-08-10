@@ -30,10 +30,15 @@ from handstand_analyzer import (  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
-OUTPUT_DIR = os.path.join(BASE_DIR, "outputs")
+# Finished videos sit here until the user clicks Download; then they are
+# copied into the system Downloads folder. This is scratch storage, not
+# the place users look for their files.
+RESULT_DIR = os.path.join(UPLOAD_DIR, "results")
+DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
-os.makedirs(OUTPUT_DIR, exist_ok=True)
+os.makedirs(RESULT_DIR, exist_ok=True)
+os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
 PREVIEW_MAX_WIDTH = 480
 PREVIEW_JPEG_QUALITY = 70
@@ -181,7 +186,7 @@ def _cleanup_scratch(job: Job, output_path: Optional[str] = None) -> None:
 def _run_job(job: Job) -> None:
     job.status = JobStatus.PROCESSING
     job.started_at = time.time()
-    output_path = os.path.join(OUTPUT_DIR, f"{job.id}.mp4")
+    output_path = os.path.join(RESULT_DIR, f"{job.id}.mp4")
 
     def progress(current: int, total: int, frame: Optional[np.ndarray]) -> None:
         job.current = current
