@@ -1,14 +1,16 @@
 """
 Background job management for video analysis.
 
-Jobs run on worker threads and report progress into an in-memory store that
-the HTTP layer polls. Every Nth rendered frame is also written to disk as a
-JPEG so the frontend can show the analysis happening live.
+Jobs run on a single worker thread (queued FIFO) and report progress into an
+in-memory store that the HTTP layer polls. Each uploaded clip is its own job —
+no stacked comparison. The UI shows progress only; the finished export is the
+video users watch.
 """
 
 from __future__ import annotations
 
 import os
+import queue
 import sys
 import threading
 import time
@@ -17,16 +19,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import Dict, List, Optional
 
-import cv2
-import numpy as np
-
 # Import the engine from the repository root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from handstand_analyzer import (  # noqa: E402
-    ComparisonAnalyzer,
-    ExportCancelled,
-    HandstandAnalyzer,
-)
+from handstand_analyzer import ExportCancelled, HandstandAnalyzer  # noqa: E402
+from muscle_up_analyzer import MuscleUpAnalyzer  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -40,8 +36,7 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
-PREVIEW_MAX_WIDTH = 480
-PREVIEW_JPEG_QUALITY = 70
+EXERCISES = ("handstand", "muscleup")
 
 
 class JobStatus(str, Enum):
@@ -55,7 +50,8 @@ class JobStatus(str, Enum):
 @dataclass
 class Job:
     id: str
-    mode: str                       # "single" | "compare"
+    exercise: str                   # "handstand" | "muscleup"
+    source_name: str                # original upload filename for the UI
     sources: List[str]
     target_height: int
     status: JobStatus = JobStatus.QUEUED
@@ -89,20 +85,17 @@ class Job:
             return None
         return max(0.0, (self.total - self.current) / rate)
 
-    def preview_path(self) -> str:
-        return os.path.join(UPLOAD_DIR, f"{self.id}_live.jpg")
-
     def to_dict(self) -> dict:
         return {
             "id": self.id,
-            "mode": self.mode,
+            "exercise": self.exercise,
+            "source_name": self.source_name,
             "status": self.status.value,
             "progress": round(self.progress, 1),
             "current": self.current,
             "total": self.total,
             "error": self.error,
             "eta_seconds": self.eta_seconds,
-            "has_preview": os.path.exists(self.preview_path()),
             "download_url": (
                 f"/api/jobs/{self.id}/download"
                 if self.status is JobStatus.DONE else None
@@ -117,10 +110,17 @@ class JobStore:
         self._jobs: Dict[str, Job] = {}
         self._lock = threading.Lock()
 
-    def create(self, mode: str, sources: List[str], target_height: int) -> Job:
+    def create(
+        self,
+        exercise: str,
+        sources: List[str],
+        target_height: int,
+        source_name: str,
+    ) -> Job:
         job = Job(
             id=uuid.uuid4().hex[:12],
-            mode=mode,
+            exercise=exercise,
+            source_name=source_name,
             sources=sources,
             target_height=target_height,
         )
@@ -141,39 +141,37 @@ class JobStore:
 
 store = JobStore()
 
+# Single worker so MediaPipe / ffmpeg do not thrash when many clips are queued.
+_job_queue: queue.Queue[Optional[Job]] = queue.Queue()
+_worker_lock = threading.Lock()
+_worker_started = False
 
-def _write_preview(job: Job, frame: np.ndarray) -> None:
-    """
-    Save a downscaled JPEG of the current frame.
 
-    Written to a temp path then renamed, so the HTTP layer never serves a
-    partially written file.
-    """
-    h, w = frame.shape[:2]
-    if w > PREVIEW_MAX_WIDTH:
-        scale = PREVIEW_MAX_WIDTH / w
-        frame = cv2.resize(
-            frame, (PREVIEW_MAX_WIDTH, max(1, int(h * scale))),
-            interpolation=cv2.INTER_AREA,
-        )
+def _ensure_worker() -> None:
+    global _worker_started
+    with _worker_lock:
+        if _worker_started:
+            return
+        thread = threading.Thread(target=_worker_loop, daemon=True)
+        thread.start()
+        _worker_started = True
 
-    # Encode in memory: cv2.imwrite picks its codec from the file extension,
-    # which rules out writing to a '.tmp' path first.
-    ok, buf = cv2.imencode(
-        ".jpg", frame, [cv2.IMWRITE_JPEG_QUALITY, PREVIEW_JPEG_QUALITY]
-    )
-    if not ok:
-        return
 
-    final = job.preview_path()
-    tmp = final + ".tmp"
-    with open(tmp, "wb") as fh:
-        fh.write(buf.tobytes())
-    os.replace(tmp, final)
+def _worker_loop() -> None:
+    while True:
+        job = _job_queue.get()
+        try:
+            if job is None:
+                continue
+            if job.cancel_event.is_set() or job.status is JobStatus.CANCELLED:
+                continue
+            _run_job(job)
+        finally:
+            _job_queue.task_done()
 
 
 def _cleanup_scratch(job: Job, output_path: Optional[str] = None) -> None:
-    paths = [*job.sources, job.preview_path()]
+    paths = list(job.sources)
     if output_path:
         paths.append(output_path)
     for path in paths:
@@ -183,26 +181,30 @@ def _cleanup_scratch(job: Job, output_path: Optional[str] = None) -> None:
             pass
 
 
+def _make_analyzer(job: Job):
+    path = job.sources[0]
+    if job.exercise == "muscleup":
+        return MuscleUpAnalyzer(path)
+    return HandstandAnalyzer(path)
+
+
 def _run_job(job: Job) -> None:
+    if job.cancel_event.is_set():
+        job.status = JobStatus.CANCELLED
+        job.finished_at = time.time()
+        _cleanup_scratch(job)
+        return
+
     job.status = JobStatus.PROCESSING
     job.started_at = time.time()
     output_path = os.path.join(RESULT_DIR, f"{job.id}.mp4")
 
-    def progress(current: int, total: int, frame: Optional[np.ndarray]) -> None:
+    def progress(current: int, total: int, _frame=None) -> None:
         job.current = current
         job.total = total
-        if frame is not None:
-            try:
-                _write_preview(job, frame)
-            except Exception:
-                pass  # a failed preview must never abort the export
 
     try:
-        if job.mode == "compare":
-            analyzer = ComparisonAnalyzer(job.sources[0], job.sources[1])
-        else:
-            analyzer = HandstandAnalyzer(job.sources[0])
-
+        analyzer = _make_analyzer(job)
         analyzer.export(
             output_path,
             job.target_height,
@@ -211,7 +213,6 @@ def _run_job(job: Job) -> None:
         )
 
         if job.cancel_event.is_set():
-            # Cancel landed after the last frame but before we marked done
             job.status = JobStatus.CANCELLED
             _cleanup_scratch(job, output_path)
         else:
@@ -229,11 +230,34 @@ def _run_job(job: Job) -> None:
         job.finished_at = time.time()
 
 
-def submit(mode: str, sources: List[str], target_height: int) -> Job:
-    """Create a job and start processing it on a daemon thread."""
-    job = store.create(mode, sources, target_height)
-    threading.Thread(target=_run_job, args=(job,), daemon=True).start()
+def submit(
+    exercise: str,
+    source_path: str,
+    source_name: str,
+    target_height: int = 0,
+) -> Job:
+    """Create a job and enqueue it on the shared worker."""
+    if exercise not in EXERCISES:
+        raise ValueError(f"unknown exercise: {exercise}")
+    _ensure_worker()
+    job = store.create(exercise, [source_path], target_height, source_name)
+    _job_queue.put(job)
     return job
+
+
+def submit_many(
+    exercise: str,
+    items: List[tuple],
+    target_height: int = 0,
+) -> List[Job]:
+    """
+    Enqueue one job per (path, original_filename) pair.
+    Processed FIFO on the shared worker.
+    """
+    return [
+        submit(exercise, path, name, target_height)
+        for path, name in items
+    ]
 
 
 def cancel(job_id: str) -> Optional[Job]:
@@ -248,9 +272,17 @@ def cancel(job_id: str) -> Optional[Job]:
         return None
     if job.status in (JobStatus.QUEUED, JobStatus.PROCESSING):
         job.cancel_event.set()
-        # Queued jobs that never started the worker loop still need a status
         if job.status is JobStatus.QUEUED:
             job.status = JobStatus.CANCELLED
             job.finished_at = time.time()
             _cleanup_scratch(job)
     return job
+
+
+def cancel_many(job_ids: List[str]) -> List[Job]:
+    out: List[Job] = []
+    for job_id in job_ids:
+        job = cancel(job_id)
+        if job is not None:
+            out.append(job)
+    return out

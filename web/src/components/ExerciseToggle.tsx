@@ -1,38 +1,38 @@
 import { motion } from "framer-motion";
-import { Rows2, Square } from "lucide-react";
-import type { Mode } from "@/lib/api";
+import { ArrowUpFromLine, PersonStanding } from "lucide-react";
+import type { Exercise } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const OPTIONS = [
   {
-    value: "single" as const,
-    label: "Single",
-    hint: "One video",
-    Icon: Square,
+    value: "handstand" as const,
+    label: "Handstand",
+    hint: "Line & lockout",
+    Icon: PersonStanding,
   },
   {
-    value: "compare" as const,
-    label: "Compare",
-    hint: "Stacked 9:16",
-    Icon: Rows2,
+    value: "muscleup" as const,
+    label: "Muscle-up",
+    hint: "Hang → lockout",
+    Icon: ArrowUpFromLine,
   },
 ];
 
 interface Props {
-  mode: Mode;
-  onChange: (mode: Mode) => void;
+  exercise: Exercise;
+  onChange: (exercise: Exercise) => void;
   disabled?: boolean;
 }
 
-export function ModeToggle({ mode, onChange, disabled }: Props) {
+export function ExerciseToggle({ exercise, onChange, disabled }: Props) {
   return (
     <div
       role="radiogroup"
-      aria-label="Analysis mode"
+      aria-label="Exercise"
       className="grid grid-cols-2 gap-1.5 rounded-2xl bg-ink-900/70 p-1.5 ring-1 ring-ink-700"
     >
       {OPTIONS.map(({ value, label, hint, Icon }) => {
-        const active = mode === value;
+        const active = exercise === value;
         return (
           <button
             key={value}
@@ -48,7 +48,7 @@ export function ModeToggle({ mode, onChange, disabled }: Props) {
           >
             {active && (
               <motion.div
-                layoutId="mode-pill"
+                layoutId="exercise-pill"
                 transition={{ type: "spring", stiffness: 420, damping: 34 }}
                 className="absolute inset-0 rounded-xl bg-ink-700/80 ring-1 ring-ink-600"
               />

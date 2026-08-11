@@ -1,5 +1,5 @@
 """
-FastAPI server for the handstand analyzer.
+FastAPI server for the calisthenics pose analyzer.
 
 Run with:
     uvicorn server.main:app --reload --port 8000
@@ -15,7 +15,7 @@ from typing import List
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from handstand_analyzer import ffmpeg_available  # noqa: E402
@@ -24,7 +24,7 @@ from . import jobs  # noqa: E402
 
 ALLOWED_EXTENSIONS = {".mp4", ".mov", ".avi", ".mkv", ".m4v", ".webm"}
 
-app = FastAPI(title="Handstand Analyzer API", version="1.0.0")
+app = FastAPI(title="Calisthenics Pose Engine API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
@@ -41,11 +41,13 @@ def health() -> dict:
         "status": "ok",
         "ffmpeg": ffmpeg_available(),
         "audio_supported": ffmpeg_available(),
+        "exercises": list(jobs.EXERCISES),
     }
 
 
-def _save_upload(upload: UploadFile) -> str:
-    ext = os.path.splitext(upload.filename or "")[1].lower()
+def _save_upload(upload: UploadFile) -> tuple[str, str]:
+    original = upload.filename or "video"
+    ext = os.path.splitext(original)[1].lower()
     if ext not in ALLOWED_EXTENSIONS:
         raise HTTPException(
             status_code=400,
@@ -57,41 +59,42 @@ def _save_upload(upload: UploadFile) -> str:
     path = os.path.join(jobs.UPLOAD_DIR, f"{uuid.uuid4().hex[:12]}{ext}")
     with open(path, "wb") as fh:
         shutil.copyfileobj(upload.file, fh)
-    return path
+    return path, os.path.basename(original)
 
 
 @app.post("/api/analyze")
 async def analyze(
     files: List[UploadFile] = File(...),
-    mode: str = Form("single"),
+    exercise: str = Form("handstand"),
 ) -> dict:
-    if mode not in ("single", "compare"):
-        raise HTTPException(400, "mode must be 'single' or 'compare'")
+    """
+    Start one independent analysis job per uploaded file.
 
-    expected = 2 if mode == "compare" else 1
-    if len(files) != expected:
+    Each clip is exported on its own; the client can download any subset and
+    concatenate elsewhere.
+    """
+    if exercise not in jobs.EXERCISES:
         raise HTTPException(
-            400, f"mode '{mode}' requires exactly {expected} file(s)"
+            400,
+            f"exercise must be one of: {', '.join(jobs.EXERCISES)}",
         )
+    if not files:
+        raise HTTPException(400, "upload at least one video")
 
-    # Always keep source resolution (0). Compare mode derives its 9:16 canvas
-    # from the native heights of the two clips inside ComparisonAnalyzer.
-    target_height = 0
-
-    saved: List[str] = []
+    saved: List[tuple[str, str]] = []
     try:
         for upload in files:
             saved.append(_save_upload(upload))
     except Exception:
-        for path in saved:
+        for path, _name in saved:
             try:
                 os.remove(path)
             except OSError:
                 pass
         raise
 
-    job = jobs.submit(mode, saved, target_height)
-    return job.to_dict()
+    created = jobs.submit_many(exercise, saved, target_height=0)
+    return {"jobs": [job.to_dict() for job in created]}
 
 
 @app.get("/api/jobs")
@@ -117,29 +120,8 @@ def cancel_job(job_id: str) -> dict:
             409, f"job cannot be cancelled (status: {job.status.value})"
         )
     jobs.cancel(job_id)
-    # Status may still be "processing" until the worker observes the flag
     refreshed = jobs.store.get(job_id)
     return refreshed.to_dict() if refreshed else job.to_dict()
-
-
-@app.get("/api/jobs/{job_id}/frame")
-def get_live_frame(job_id: str) -> Response:
-    """Latest rendered frame, for the in-progress preview."""
-    job = jobs.store.get(job_id)
-    if job is None:
-        raise HTTPException(404, "job not found")
-
-    path = job.preview_path()
-    if not os.path.exists(path):
-        raise HTTPException(404, "no preview frame yet")
-
-    with open(path, "rb") as fh:
-        data = fh.read()
-    return Response(
-        content=data,
-        media_type="image/jpeg",
-        headers={"Cache-Control": "no-store"},
-    )
 
 
 @app.get("/api/jobs/{job_id}/download")
@@ -159,8 +141,10 @@ def download(job_id: str, save: bool = False) -> FileResponse:
     if not os.path.exists(job.output_path):
         raise HTTPException(410, "output file is no longer available")
 
-    suffix = "comparison" if job.mode == "compare" else "analysis"
-    filename = f"handstand_{suffix}_{job.id}.mp4"
+    base = os.path.splitext(job.source_name)[0] or "clip"
+    # Keep downloads filesystem-safe and short
+    safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)[:40]
+    filename = f"{job.exercise}_{safe}_{job.id}.mp4"
 
     if save:
         dest = os.path.join(jobs.DOWNLOADS_DIR, filename)

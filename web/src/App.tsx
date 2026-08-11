@@ -2,26 +2,27 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { AlertTriangle, Loader2, VolumeX, Zap } from "lucide-react";
 import { Dropzone } from "@/components/Dropzone";
-import { ModeToggle } from "@/components/ModeToggle";
+import { ExerciseToggle } from "@/components/ExerciseToggle";
 import { PreviewStage } from "@/components/PreviewStage";
 import {
   cancelJob,
   getHealth,
   getJob,
+  isActive,
+  isTerminal,
   submitAnalysis,
+  type Exercise,
   type Health,
   type Job,
-  type Mode,
 } from "@/lib/api";
 import { cn } from "@/lib/utils";
 
 const POLL_MS = 700;
 
 export default function App() {
-  const [mode, setMode] = useState<Mode>("single");
-  const [fileA, setFileA] = useState<File | null>(null);
-  const [fileB, setFileB] = useState<File | null>(null);
-  const [job, setJob] = useState<Job | null>(null);
+  const [exercise, setExercise] = useState<Exercise>("handstand");
+  const [files, setFiles] = useState<File[]>([]);
+  const [jobs, setJobs] = useState<Job[]>([]);
   const [submitting, setSubmitting] = useState(false);
   const [cancelling, setCancelling] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -33,11 +34,6 @@ export default function App() {
     getHealth().then(setHealth).catch(() => setHealth(null));
   }, []);
 
-  const changeMode = (next: Mode) => {
-    setMode(next);
-    if (next === "single") setFileB(null);
-  };
-
   const stopPolling = useCallback(() => {
     if (pollRef.current !== null) {
       clearInterval(pollRef.current);
@@ -47,22 +43,17 @@ export default function App() {
 
   useEffect(() => stopPolling, [stopPolling]);
 
-  const isCompare = mode === "compare";
-  const ready = isCompare ? Boolean(fileA && fileB) : Boolean(fileA);
+  const ready = files.length > 0;
   const busy =
-    submitting || job?.status === "processing" || job?.status === "queued";
+    submitting || jobs.some(isActive);
 
-  const startPolling = (jobId: string) => {
+  const startPolling = (jobIds: string[]) => {
     stopPolling();
     pollRef.current = window.setInterval(async () => {
       try {
-        const updated = await getJob(jobId);
-        setJob(updated);
-        if (
-          updated.status === "done" ||
-          updated.status === "error" ||
-          updated.status === "cancelled"
-        ) {
+        const updated = await Promise.all(jobIds.map((id) => getJob(id)));
+        setJobs(updated);
+        if (updated.every(isTerminal)) {
           setCancelling(false);
           stopPolling();
         }
@@ -80,10 +71,9 @@ export default function App() {
     setCancelling(false);
     setSubmitting(true);
     try {
-      const files = isCompare ? [fileA!, fileB!] : [fileA!];
-      const created = await submitAnalysis(files, mode);
-      setJob(created);
-      startPolling(created.id);
+      const created = await submitAnalysis(files, exercise);
+      setJobs(created);
+      startPolling(created.map((j) => j.id));
     } catch (err) {
       setError(err instanceof Error ? err.message : "Could not start analysis");
     } finally {
@@ -92,16 +82,19 @@ export default function App() {
   };
 
   const cancel = async () => {
-    if (!job || cancelling) return;
-    if (job.status !== "processing" && job.status !== "queued") return;
+    if (cancelling) return;
+    const active = jobs.filter(isActive);
+    if (active.length === 0) return;
     setCancelling(true);
     setError(null);
     try {
-      const updated = await cancelJob(job.id);
-      setJob(updated);
-      // Keep polling until the worker observes the flag and flips to cancelled
-      if (updated.status === "processing" || updated.status === "queued") {
-        startPolling(job.id);
+      const updatedList = await Promise.all(
+        active.map((job) => cancelJob(job.id)),
+      );
+      const byId = new Map(updatedList.map((j) => [j.id, j]));
+      setJobs((prev) => prev.map((j) => byId.get(j.id) ?? j));
+      if (updatedList.some(isActive)) {
+        startPolling(jobs.map((j) => j.id));
       } else {
         setCancelling(false);
         stopPolling();
@@ -114,46 +107,43 @@ export default function App() {
 
   const reset = () => {
     stopPolling();
-    setJob(null);
+    setJobs([]);
     setError(null);
     setCancelling(false);
-    setFileA(null);
-    setFileB(null);
+    setFiles([]);
   };
+
+  const hint =
+    exercise === "muscleup"
+      ? "Muscle-up phases (hang → pull → transition → dip → lockout) colour the skeleton. Works from side, front, or 3/4 camera angles."
+      : "The colour-coded skeleton is burned into each export: green means straight, red means buckling. Upload several angles — each stays its own file.";
 
   return (
     <div className="relative min-h-screen">
       <Backdrop />
 
       <div className="relative mx-auto flex min-h-screen max-w-[1400px] flex-col px-6 py-8 lg:px-10">
-        <Header health={health} />
+        <Header health={health} exercise={exercise} />
 
         <main className="mt-8 grid flex-1 grid-cols-1 gap-8 lg:grid-cols-[380px_1fr] lg:gap-10">
-          {/* ---------------- Controls ---------------- */}
           <motion.aside
             initial={{ opacity: 0, x: -12 }}
             animate={{ opacity: 1, x: 0 }}
             transition={{ duration: 0.4 }}
             className="flex flex-col gap-6 rounded-3xl border border-ink-700/70 bg-ink-900/40 p-6 backdrop-blur-sm"
           >
-            <ModeToggle mode={mode} onChange={changeMode} disabled={busy} />
+            <ExerciseToggle
+              exercise={exercise}
+              onChange={setExercise}
+              disabled={busy}
+            />
 
-            <div className="flex flex-col gap-4">
-              <Dropzone
-                label={isCompare ? "Video A — top" : "Your video"}
-                file={fileA}
-                onFile={setFileA}
-                disabled={busy}
-              />
-              {isCompare && (
-                <Dropzone
-                  label="Video B — bottom"
-                  file={fileB}
-                  onFile={setFileB}
-                  disabled={busy}
-                />
-              )}
-            </div>
+            <Dropzone
+              label={files.length > 1 ? "Your videos" : "Your video"}
+              files={files}
+              onFiles={setFiles}
+              disabled={busy}
+            />
 
             <button
               onClick={start}
@@ -174,7 +164,7 @@ export default function App() {
               ) : (
                 <>
                   <Zap className="size-4" />
-                  Analyze
+                  Analyze{files.length > 1 ? ` ${files.length}` : ""}
                 </>
               )}
             </button>
@@ -201,13 +191,10 @@ export default function App() {
             )}
 
             <p className="mt-auto text-[11px] leading-relaxed text-ink-400">
-              {isCompare
-                ? "Both clips are stacked into one 9:16 portrait video, sized for Instagram Reels and TikTok."
-                : "The colour-coded skeleton is burned into the exported video: green means straight, red means buckling."}
+              {hint}
             </p>
           </motion.aside>
 
-          {/* ---------------- Stage ---------------- */}
           <motion.section
             initial={{ opacity: 0, y: 12 }}
             animate={{ opacity: 1, y: 0 }}
@@ -215,7 +202,7 @@ export default function App() {
             className="flex min-h-[560px] flex-col lg:min-h-0"
           >
             <PreviewStage
-              job={job}
+              jobs={jobs}
               onReset={reset}
               onCancel={busy ? cancel : undefined}
               cancelling={cancelling}
@@ -227,8 +214,21 @@ export default function App() {
   );
 }
 
-function Header({ health }: { health: Health | null }) {
+function Header({
+  health,
+  exercise,
+}: {
+  health: Health | null;
+  exercise: Exercise;
+}) {
   const online = health?.status === "ok";
+  const title =
+    exercise === "muscleup" ? "Muscle-up Analyzer" : "Handstand Analyzer";
+  const blurb =
+    exercise === "muscleup"
+      ? "Frame-by-frame feedback on your muscle-up — phase-aware skeleton colouring from hang through lockout, rendered onto your video."
+      : "Frame-by-frame biomechanical feedback on your handstand — a colour-coded skeleton that shows exactly which joints are bending, rendered straight onto your video.";
+
   return (
     <header className="flex flex-wrap items-end justify-between gap-4">
       <motion.div
@@ -241,13 +241,11 @@ function Header({ health }: { health: Health | null }) {
             <Zap className="size-4 text-accent" />
           </div>
           <h1 className="text-xl font-semibold tracking-tight text-white">
-            Handstand Analyzer
+            {title}
           </h1>
         </div>
         <p className="mt-2 max-w-xl text-sm text-balance text-ink-400">
-          Frame-by-frame biomechanical feedback on your handstand — a
-          colour-coded skeleton that shows exactly which joints are bending,
-          rendered straight onto your video.
+          {blurb}
         </p>
       </motion.div>
 

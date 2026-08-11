@@ -1246,34 +1246,41 @@ class ComparisonAnalyzer:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Handstand pose analyzer — biomechanical video feedback.",
+        description="Calisthenics pose analyzer — biomechanical video feedback.",
         epilog=(
             "Playback controls: Q quit | F fullscreen | SPACE pause | , . seek"
         ),
     )
     parser.add_argument(
-        "videos", nargs="+", metavar="VIDEO",
-        help="One video to analyze, or two to compare side-by-side",
+        "video", metavar="VIDEO",
+        help="Video file to analyze",
+    )
+    parser.add_argument(
+        "--exercise",
+        choices=("handstand", "muscleup"),
+        default="handstand",
+        help="Exercise model (default: handstand)",
     )
     parser.add_argument(
         "-o", "--output", metavar="PATH",
         help="Export to this file instead of opening a playback window",
     )
     parser.add_argument(
-        "--height", type=int, default=1080, metavar="PX",
-        help="Output height in pixels (default: 1080; comparison uses 1920)",
+        "--height", type=int, default=0, metavar="PX",
+        help="Output height in pixels (default: 0 = native source height)",
     )
     args = parser.parse_args()
 
-    if len(args.videos) > 2:
-        parser.error("provide at most two videos")
+    if not os.path.isfile(args.video):
+        print(f"[ERROR] Video not found: '{args.video}'", file=sys.stderr)
+        return 1
 
-    for path in args.videos:
-        if not os.path.isfile(path):
-            print(f"[ERROR] Video not found: '{path}'", file=sys.stderr)
-            return 1
+    from muscle_up_analyzer import MuscleUpAnalyzer
 
-    compare = len(args.videos) == 2
+    def make_analyzer():
+        if args.exercise == "muscleup":
+            return MuscleUpAnalyzer(args.video)
+        return HandstandAnalyzer(args.video)
 
     try:
         if args.output:
@@ -1281,23 +1288,18 @@ def main() -> int:
                 pct = 100.0 * current / max(total, 1)
                 print(f"\r  {pct:5.1f}%  ({current}/{total})", end="", flush=True)
 
-            if compare:
-                height = args.height if args.height != 1080 else 1920
-                analyzer = ComparisonAnalyzer(args.videos[0], args.videos[1])
-            else:
-                height = args.height
-                analyzer = HandstandAnalyzer(args.videos[0])
-
-            print(f"Exporting to {args.output} at {height}px...")
+            analyzer = make_analyzer()
+            height = args.height
+            print(
+                f"Exporting {args.exercise} to {args.output}"
+                f" (height={'native' if height <= 0 else height})..."
+            )
             if not ffmpeg_available():
                 print("[WARN] ffmpeg not found — export will have no audio.")
             analyzer.export(args.output, height, report)
             print(f"\nDone: {args.output}")
         else:
-            if compare:
-                ComparisonAnalyzer(args.videos[0], args.videos[1]).run()
-            else:
-                HandstandAnalyzer(args.videos[0]).run()
+            make_analyzer().run()
     except FileNotFoundError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1
