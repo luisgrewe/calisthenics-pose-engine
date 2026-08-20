@@ -1,28 +1,55 @@
 # Calisthenics Pose Engine
 
-Local biomechanical analysis for handstand video. MediaPipe Pose tracks the athlete frame by frame; a One-Euro Filter stabilizes the landmarks; the engine burns a colour-coded skeleton and plumb line into the export so alignment faults are visible without HUD clutter.
-
-Runs entirely on your machine — web UI on localhost, or a CLI for playback and headless export.
+Local handstand analysis. You upload a clip; the app runs MediaPipe Pose on every frame, measures joint angles, and burns a colour-coded skeleton into a new video you can download. Everything stays on your machine.
 
 ---
 
-## Capabilities
+## How it works
 
-| Area | Detail |
-|------|--------|
-| Overlay | Per-segment colour from joint angle (green / amber / red), angle arcs, wrist plumb line |
-| Tracking | Occlusion-aware left/right selection, body-relative overlay scale |
-| Batch | Upload one or more clips — each analysed independently, pick which to download |
-| Interface | React web app with progress UI, cancel, download to `~/Downloads` |
-| CLI | Interactive OpenCV playback or file export |
+```
+video file
+   → decode frame (respect rotation metadata)
+   → MediaPipe Pose Landmarker (33 landmarks)
+   → pick left or right side (higher visibility wins)
+   → One-Euro Filter (smooth jitter without much lag)
+   → joint angles + lean vs vertical + distance from wrist plumb line
+   → colour the skeleton + draw arcs / plumb line
+   → write frame → ffmpeg re-encode + mux audio → MP4
+```
 
-The burned-in overlay is intentionally minimal: no metric panels, scores, or coaching text. Segment colour is the feedback.
+There is **no separate “handstand ML model”**. The pose model is generic. Handstand-specific logic is the angle math and the overlay rules on top of those landmarks.
+
+| Step | What actually happens |
+|------|------------------------|
+| Tracking | Full-body landmarks each frame; if one arm/leg is occluded, the clearer side is used |
+| Smoothing | One-Euro Filter per joint axis so the skeleton does not flicker |
+| Angles | Elbow, shoulder, hip, knee from 2D pixel positions (camera-plane angles, not true 3D) |
+| Colour | Green / amber / red from how close each segment is to “straight” (~180°) |
+| Plumb line | Vertical through the wrist — balance cue vs hip/ankle drift |
+| Hold badge | Shown only while an inverted, decently aligned position is sustained (frame-counted, not wall-clock) |
+| Export | Native resolution by default; OpenCV writes a temp file, then ffmpeg (if installed) re-encodes with libx264 and keeps audio |
+
+### What you see in the UI
+
+1. Drop one or more videos (each angle stays its **own** file — nothing is stacked or compared).
+2. While jobs run you only see **progress** (%, frames, ETA). There is no live video preview — that looked broken and was removed on purpose.
+3. When a job finishes, play the export in the browser, tick the clips you want, download to `~/Downloads`.
+4. Stitch multi-angle clips in your editor if you want a reel.
+
+Jobs are queued and processed **one at a time** on the API.
+
+### Limits (important)
+
+- **2D angles** — a camera that is not roughly side-on foreshortens joints; colours can look “too good” or “too bad”.
+- **Not a coach** — no spoken cues, no score HUD in the export; colour is the feedback.
+- **Handstand only** on `main` — other exercises belong on feature branches.
+- **ffmpeg optional** — without it, exports still work but may be choppier and silent.
 
 ---
 
 ## Quick start
 
-**Requirements:** Python 3.11+, Node.js 20+, ffmpeg (optional, for audio on exports)
+**Requirements:** Python 3.11+, Node.js 20+, ffmpeg (optional, for smooth audio exports)
 
 ```bash
 python3 -m venv .venv
@@ -44,7 +71,7 @@ brew install ffmpeg                # optional — macOS
 | Web app | http://localhost:5173 |
 | API | http://127.0.0.1:8000 |
 
-`run.sh` creates the model directory if needed, installs frontend dependencies on first run, and starts both processes. Stop with Ctrl-C.
+`run.sh` downloads the pose model if needed, installs frontend deps on first run, and starts API + Vite. Stop with Ctrl-C (may take a moment if a job is mid-export).
 
 Manual start:
 
@@ -55,26 +82,34 @@ cd web && npm install && npm run dev           # terminal 2
 
 ---
 
-## Web app
+## Overlay reference
 
-1. Drop one or more handstand videos (each camera angle stays its own file).
-2. **Analyze** — progress only while jobs run; **Stop** cancels the queue.
-3. Preview any finished clip, select which to keep, then **Download** — files go to your system Downloads folder (`~/Downloads` on macOS). Stitch them in your editor if you want a multi-angle reel.
+| Segment | Driven by |
+|---------|-----------|
+| Wrist → Elbow → Shoulder | Elbow angle (target ~180°) |
+| Shoulder → Hip | Worse of shoulder angle and body lean |
+| Hip → Knee → Ankle | Worse of knee and hip angle |
 
-Supported inputs: `.mp4`, `.mov`, `.avi`, `.mkv`, `.m4v`, `.webm`.
+| Colour | Meaning |
+|--------|---------|
+| Green | ≥ 170° (looks locked) |
+| Amber | 155–170° |
+| Red | < 155° (clear bend) |
+
+A piked hip turns the leg segments amber/red even when the knee itself is straight. The cyan line is the wrist plumb line.
 
 ---
 
 ## CLI
 
 ```bash
-# Playback window
+# Interactive playback
 python handstand_analyzer.py path/to/clip.MOV
 
-# Export with overlay
+# Headless export
 python handstand_analyzer.py path/to/clip.MOV -o out.mp4
 
-# Output height (default 0 = native)
+# Optional height (0 = native, default)
 python handstand_analyzer.py clip.MOV -o out.mp4 --height 1080
 ```
 
@@ -87,35 +122,17 @@ python handstand_analyzer.py clip.MOV -o out.mp4 --height 1080
 
 ---
 
-## Overlay reference
-
-| Segment | Driven by |
-|---------|-----------|
-| Wrist → Elbow → Shoulder | Elbow angle |
-| Shoulder → Hip | Worse of shoulder angle and body lean |
-| Hip → Knee → Ankle | Worse of knee and hip angle |
-
-| Colour | Threshold |
-|--------|-----------|
-| Green | ≥ 170° |
-| Amber | 155–170° |
-| Red | < 155° |
-
-A piked hip turns the leg segments amber/red even when the knee is straight. The cyan vertical is the wrist plumb line — deviation of hip and ankle from that line indicates over- or underbalance.
-
----
-
 ## Repository layout
 
 ```
 calisthenics-pose-engine/
-├── handstand_analyzer.py   # Pose engine, rendering, CLI
-├── text_overlay.py         # Optional Pillow typography helpers
+├── handstand_analyzer.py   # Pose → biomechanics → overlay → export / CLI
+├── text_overlay.py         # Pill badges (hold timer typography)
 ├── server/
-│   ├── main.py             # FastAPI application
-│   └── jobs.py             # Background jobs, cancel, scratch storage
-├── web/                    # React + Vite + Tailwind UI
-├── models/                 # PoseLandmarker .task (gitignored)
+│   ├── main.py             # FastAPI: upload, jobs, download
+│   └── jobs.py             # FIFO worker queue, cancel, scratch files
+├── web/                    # React + Vite UI
+├── models/                 # pose_landmarker_full.task (gitignored)
 ├── uploads/                # Transient uploads / results (gitignored)
 ├── requirements.txt
 └── run.sh
@@ -127,20 +144,18 @@ calisthenics-pose-engine/
 
 | Method | Path | Description |
 |--------|------|-------------|
-| `GET` | `/api/health` | Liveness; reports ffmpeg availability |
-| `POST` | `/api/analyze` | Start jobs (`files`) — one job per file |
+| `GET` | `/api/health` | Liveness; reports ffmpeg |
+| `POST` | `/api/analyze` | `multipart` field `files` — one job per file |
 | `GET` | `/api/jobs` | List jobs |
 | `GET` | `/api/jobs/{id}` | Status, progress, ETA |
-| `POST` | `/api/jobs/{id}/cancel` | Request cancellation |
+| `POST` | `/api/jobs/{id}/cancel` | Request cancel |
 | `GET` | `/api/jobs/{id}/download` | Stream result; `?save=1` also copies to Downloads |
-
-Exports keep the source resolution. Multiple uploads are queued and processed one at a time.
 
 ---
 
-## Performance notes
+## Performance
 
-On Apple Silicon, expect roughly 15–20 analyzed frames per second at 1080p and ~55 at 480p. A one-minute 30 fps clip is on the order of two minutes at 1080p. Frames are downscaled before inference, so exporting at 1080p instead of 4K is close to a 4× reduction in work.
+On Apple Silicon, rough ballpark: ~15–20 analysed frames/s at 1080p, much faster at lower heights. A one-minute 30 fps clip is often on the order of a couple of minutes wall-clock at full HD. Native 4K is slower because every pixel goes through inference and drawing.
 
 ---
 
@@ -152,4 +167,4 @@ On Apple Silicon, expect roughly 15–20 analyzed frames per second at 1080p and
 | API | FastAPI, Uvicorn, python-multipart |
 | UI | React, Vite, Tailwind CSS, Framer Motion |
 
-NumPy is pinned below 2.0 for MediaPipe compatibility. MediaPipe 0.10.30+ requires the Tasks API and the `.task` model file under `models/`.
+NumPy is pinned below 2.0 for MediaPipe compatibility. MediaPipe 0.10.30+ needs the `.task` model under `models/`.
