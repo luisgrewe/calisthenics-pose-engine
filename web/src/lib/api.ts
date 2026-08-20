@@ -5,11 +5,8 @@ export type JobStatus =
   | "error"
   | "cancelled";
 
-export type Exercise = "handstand" | "muscleup";
-
 export interface Job {
   id: string;
-  exercise: Exercise;
   source_name: string;
   status: JobStatus;
   progress: number;
@@ -24,7 +21,6 @@ export interface Health {
   status: string;
   ffmpeg: boolean;
   audio_supported: boolean;
-  exercises?: string[];
 }
 
 async function unwrap<T>(res: Response): Promise<T> {
@@ -45,13 +41,9 @@ export async function getHealth(): Promise<Health> {
   return unwrap<Health>(await fetch("/api/health"));
 }
 
-export async function submitAnalysis(
-  files: File[],
-  exercise: Exercise,
-): Promise<Job[]> {
+export async function submitAnalysis(files: File[]): Promise<Job[]> {
   const form = new FormData();
   files.forEach((file) => form.append("files", file));
-  form.append("exercise", exercise);
 
   const body = await unwrap<{ jobs: Job[] }>(
     await fetch("/api/analyze", { method: "POST", body: form }),

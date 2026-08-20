@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { motion } from "framer-motion";
 import { AlertTriangle, Loader2, VolumeX, Zap } from "lucide-react";
 import { Dropzone } from "@/components/Dropzone";
-import { ExerciseToggle } from "@/components/ExerciseToggle";
 import { PreviewStage } from "@/components/PreviewStage";
 import {
   cancelJob,
@@ -11,7 +10,6 @@ import {
   isActive,
   isTerminal,
   submitAnalysis,
-  type Exercise,
   type Health,
   type Job,
 } from "@/lib/api";
@@ -20,7 +18,6 @@ import { cn } from "@/lib/utils";
 const POLL_MS = 700;
 
 export default function App() {
-  const [exercise, setExercise] = useState<Exercise>("handstand");
   const [files, setFiles] = useState<File[]>([]);
   const [jobs, setJobs] = useState<Job[]>([]);
   const [submitting, setSubmitting] = useState(false);
@@ -44,8 +41,7 @@ export default function App() {
   useEffect(() => stopPolling, [stopPolling]);
 
   const ready = files.length > 0;
-  const busy =
-    submitting || jobs.some(isActive);
+  const busy = submitting || jobs.some(isActive);
 
   const startPolling = (jobIds: string[]) => {
     stopPolling();
@@ -71,7 +67,7 @@ export default function App() {
     setCancelling(false);
     setSubmitting(true);
     try {
-      const created = await submitAnalysis(files, exercise);
+      const created = await submitAnalysis(files);
       setJobs(created);
       startPolling(created.map((j) => j.id));
     } catch (err) {
@@ -113,17 +109,12 @@ export default function App() {
     setFiles([]);
   };
 
-  const hint =
-    exercise === "muscleup"
-      ? "Muscle-up phases (hang → pull → transition → dip → lockout) colour the skeleton. Works from side, front, or 3/4 camera angles."
-      : "The colour-coded skeleton is burned into each export: green means straight, red means buckling. Upload several angles — each stays its own file.";
-
   return (
     <div className="relative min-h-screen">
       <Backdrop />
 
       <div className="relative mx-auto flex min-h-screen max-w-[1400px] flex-col px-6 py-8 lg:px-10">
-        <Header health={health} exercise={exercise} />
+        <Header health={health} />
 
         <main className="mt-8 grid flex-1 grid-cols-1 gap-8 lg:grid-cols-[380px_1fr] lg:gap-10">
           <motion.aside
@@ -132,12 +123,6 @@ export default function App() {
             transition={{ duration: 0.4 }}
             className="flex flex-col gap-6 rounded-3xl border border-ink-700/70 bg-ink-900/40 p-6 backdrop-blur-sm"
           >
-            <ExerciseToggle
-              exercise={exercise}
-              onChange={setExercise}
-              disabled={busy}
-            />
-
             <Dropzone
               label={files.length > 1 ? "Your videos" : "Your video"}
               files={files}
@@ -191,7 +176,9 @@ export default function App() {
             )}
 
             <p className="mt-auto text-[11px] leading-relaxed text-ink-400">
-              {hint}
+              The colour-coded skeleton is burned into each export: green means
+              straight, red means buckling. Upload several angles — each stays
+              its own file.
             </p>
           </motion.aside>
 
@@ -214,20 +201,8 @@ export default function App() {
   );
 }
 
-function Header({
-  health,
-  exercise,
-}: {
-  health: Health | null;
-  exercise: Exercise;
-}) {
+function Header({ health }: { health: Health | null }) {
   const online = health?.status === "ok";
-  const title =
-    exercise === "muscleup" ? "Muscle-up Analyzer" : "Handstand Analyzer";
-  const blurb =
-    exercise === "muscleup"
-      ? "Frame-by-frame feedback on your muscle-up — phase-aware skeleton colouring from hang through lockout, rendered onto your video."
-      : "Frame-by-frame biomechanical feedback on your handstand — a colour-coded skeleton that shows exactly which joints are bending, rendered straight onto your video.";
 
   return (
     <header className="flex flex-wrap items-end justify-between gap-4">
@@ -241,11 +216,13 @@ function Header({
             <Zap className="size-4 text-accent" />
           </div>
           <h1 className="text-xl font-semibold tracking-tight text-white">
-            {title}
+            Handstand Analyzer
           </h1>
         </div>
         <p className="mt-2 max-w-xl text-sm text-balance text-ink-400">
-          {blurb}
+          Frame-by-frame biomechanical feedback on your handstand — a
+          colour-coded skeleton that shows exactly which joints are bending,
+          rendered straight onto your video.
         </p>
       </motion.div>
 

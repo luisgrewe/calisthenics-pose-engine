@@ -1246,7 +1246,7 @@ class ComparisonAnalyzer:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Calisthenics pose analyzer — biomechanical video feedback.",
+        description="Handstand pose analyzer — biomechanical video feedback.",
         epilog=(
             "Playback controls: Q quit | F fullscreen | SPACE pause | , . seek"
         ),
@@ -1254,12 +1254,6 @@ def main() -> int:
     parser.add_argument(
         "video", metavar="VIDEO",
         help="Video file to analyze",
-    )
-    parser.add_argument(
-        "--exercise",
-        choices=("handstand", "muscleup"),
-        default="handstand",
-        help="Exercise model (default: handstand)",
     )
     parser.add_argument(
         "-o", "--output", metavar="PATH",
@@ -1275,23 +1269,16 @@ def main() -> int:
         print(f"[ERROR] Video not found: '{args.video}'", file=sys.stderr)
         return 1
 
-    from muscle_up_analyzer import MuscleUpAnalyzer
-
-    def make_analyzer():
-        if args.exercise == "muscleup":
-            return MuscleUpAnalyzer(args.video)
-        return HandstandAnalyzer(args.video)
-
     try:
         if args.output:
             def report(current: int, total: int, _frame) -> None:
                 pct = 100.0 * current / max(total, 1)
                 print(f"\r  {pct:5.1f}%  ({current}/{total})", end="", flush=True)
 
-            analyzer = make_analyzer()
+            analyzer = HandstandAnalyzer(args.video)
             height = args.height
             print(
-                f"Exporting {args.exercise} to {args.output}"
+                f"Exporting to {args.output}"
                 f" (height={'native' if height <= 0 else height})..."
             )
             if not ffmpeg_available():
@@ -1299,7 +1286,7 @@ def main() -> int:
             analyzer.export(args.output, height, report)
             print(f"\nDone: {args.output}")
         else:
-            make_analyzer().run()
+            HandstandAnalyzer(args.video).run()
     except FileNotFoundError as exc:
         print(f"[ERROR] {exc}", file=sys.stderr)
         return 1

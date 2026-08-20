@@ -13,7 +13,7 @@ import sys
 import uuid
 from typing import List
 
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 
@@ -41,7 +41,6 @@ def health() -> dict:
         "status": "ok",
         "ffmpeg": ffmpeg_available(),
         "audio_supported": ffmpeg_available(),
-        "exercises": list(jobs.EXERCISES),
     }
 
 
@@ -65,19 +64,13 @@ def _save_upload(upload: UploadFile) -> tuple[str, str]:
 @app.post("/api/analyze")
 async def analyze(
     files: List[UploadFile] = File(...),
-    exercise: str = Form("handstand"),
 ) -> dict:
     """
-    Start one independent analysis job per uploaded file.
+    Start one independent handstand analysis job per uploaded file.
 
     Each clip is exported on its own; the client can download any subset and
     concatenate elsewhere.
     """
-    if exercise not in jobs.EXERCISES:
-        raise HTTPException(
-            400,
-            f"exercise must be one of: {', '.join(jobs.EXERCISES)}",
-        )
     if not files:
         raise HTTPException(400, "upload at least one video")
 
@@ -93,7 +86,7 @@ async def analyze(
                 pass
         raise
 
-    created = jobs.submit_many(exercise, saved, target_height=0)
+    created = jobs.submit_many(saved, target_height=0)
     return {"jobs": [job.to_dict() for job in created]}
 
 
@@ -144,7 +137,7 @@ def download(job_id: str, save: bool = False) -> FileResponse:
     base = os.path.splitext(job.source_name)[0] or "clip"
     # Keep downloads filesystem-safe and short
     safe = "".join(c if c.isalnum() or c in "-_" else "_" for c in base)[:40]
-    filename = f"{job.exercise}_{safe}_{job.id}.mp4"
+    filename = f"handstand_{safe}_{job.id}.mp4"
 
     if save:
         dest = os.path.join(jobs.DOWNLOADS_DIR, filename)

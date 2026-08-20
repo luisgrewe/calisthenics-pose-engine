@@ -1,6 +1,6 @@
 # Calisthenics Pose Engine
 
-Local biomechanical analysis for handstand and muscle-up video. MediaPipe Pose tracks the athlete frame by frame; a One-Euro Filter stabilizes the landmarks; the engine burns a colour-coded skeleton into the export so faults are visible without HUD clutter.
+Local biomechanical analysis for handstand video. MediaPipe Pose tracks the athlete frame by frame; a One-Euro Filter stabilizes the landmarks; the engine burns a colour-coded skeleton and plumb line into the export so alignment faults are visible without HUD clutter.
 
 Runs entirely on your machine — web UI on localhost, or a CLI for playback and headless export.
 
@@ -10,14 +10,13 @@ Runs entirely on your machine — web UI on localhost, or a CLI for playback and
 
 | Area | Detail |
 |------|--------|
-| Exercises | Handstand (line / lockout) and muscle-up (hang → lockout phases) |
-| Overlay | Per-segment colour from joint angle (green / amber / red), angle arcs; handstand plumb line; muscle-up phase badge |
+| Overlay | Per-segment colour from joint angle (green / amber / red), angle arcs, wrist plumb line |
 | Tracking | Occlusion-aware left/right selection, body-relative overlay scale |
 | Batch | Upload one or more clips — each analysed independently, pick which to download |
 | Interface | React web app with progress UI, cancel, download to `~/Downloads` |
 | CLI | Interactive OpenCV playback or file export |
 
-The burned-in overlay is intentionally minimal: no metric panels, scores, or coaching text. Segment colour (and muscle-up phase) is the feedback.
+The burned-in overlay is intentionally minimal: no metric panels, scores, or coaching text. Segment colour is the feedback.
 
 ---
 
@@ -58,10 +57,9 @@ cd web && npm install && npm run dev           # terminal 2
 
 ## Web app
 
-1. Choose **Handstand** or **Muscle-up**.
-2. Drop one or more videos (each camera angle stays its own file).
-3. **Analyze** — progress only while jobs run; **Stop** cancels the queue.
-4. Preview any finished clip, select which to keep, then **Download** — files go to your system Downloads folder (`~/Downloads` on macOS). Stitch them in your editor if you want a multi-angle reel.
+1. Drop one or more handstand videos (each camera angle stays its own file).
+2. **Analyze** — progress only while jobs run; **Stop** cancels the queue.
+3. Preview any finished clip, select which to keep, then **Download** — files go to your system Downloads folder (`~/Downloads` on macOS). Stitch them in your editor if you want a multi-angle reel.
 
 Supported inputs: `.mp4`, `.mov`, `.avi`, `.mkv`, `.m4v`, `.webm`.
 
@@ -75,9 +73,6 @@ python handstand_analyzer.py path/to/clip.MOV
 
 # Export with overlay
 python handstand_analyzer.py path/to/clip.MOV -o out.mp4
-
-# Muscle-up
-python handstand_analyzer.py path/to/clip.MOV --exercise muscleup -o out.mp4
 
 # Output height (default 0 = native)
 python handstand_analyzer.py clip.MOV -o out.mp4 --height 1080
@@ -94,8 +89,6 @@ python handstand_analyzer.py clip.MOV -o out.mp4 --height 1080
 
 ## Overlay reference
 
-### Handstand
-
 | Segment | Driven by |
 |---------|-----------|
 | Wrist → Elbow → Shoulder | Elbow angle |
@@ -110,18 +103,13 @@ python handstand_analyzer.py clip.MOV -o out.mp4 --height 1080
 
 A piked hip turns the leg segments amber/red even when the knee is straight. The cyan vertical is the wrist plumb line — deviation of hip and ankle from that line indicates over- or underbalance.
 
-### Muscle-up
-
-Phases are inferred from elbow bend and hip height relative to the wrists (torso-normalised so side / front / 3/4 views stay comparable): **hang → pull → transition → dip → lockout**. Arm colour grades closeness to the phase’s target elbow angle (straight at hang/lockout, bent during pull/dip).
-
 ---
 
 ## Repository layout
 
 ```
 calisthenics-pose-engine/
-├── handstand_analyzer.py   # Handstand engine, rendering, CLI
-├── muscle_up_analyzer.py   # Muscle-up phases + overlay
+├── handstand_analyzer.py   # Pose engine, rendering, CLI
 ├── text_overlay.py         # Optional Pillow typography helpers
 ├── server/
 │   ├── main.py             # FastAPI application
@@ -140,13 +128,13 @@ calisthenics-pose-engine/
 | Method | Path | Description |
 |--------|------|-------------|
 | `GET` | `/api/health` | Liveness; reports ffmpeg availability |
-| `POST` | `/api/analyze` | Start jobs (`files`, `exercise`) — one job per file |
+| `POST` | `/api/analyze` | Start jobs (`files`) — one job per file |
 | `GET` | `/api/jobs` | List jobs |
 | `GET` | `/api/jobs/{id}` | Status, progress, ETA |
 | `POST` | `/api/jobs/{id}/cancel` | Request cancellation |
 | `GET` | `/api/jobs/{id}/download` | Stream result; `?save=1` also copies to Downloads |
 
-`exercise`: `handstand` \| `muscleup`. Exports keep the source resolution. Multiple uploads are queued and processed one at a time.
+Exports keep the source resolution. Multiple uploads are queued and processed one at a time.
 
 ---
 

@@ -22,7 +22,6 @@ from typing import Dict, List, Optional
 # Import the engine from the repository root
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from handstand_analyzer import ExportCancelled, HandstandAnalyzer  # noqa: E402
-from muscle_up_analyzer import MuscleUpAnalyzer  # noqa: E402
 
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
@@ -36,8 +35,6 @@ os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
 os.makedirs(DOWNLOADS_DIR, exist_ok=True)
 
-EXERCISES = ("handstand", "muscleup")
-
 
 class JobStatus(str, Enum):
     QUEUED = "queued"
@@ -50,7 +47,6 @@ class JobStatus(str, Enum):
 @dataclass
 class Job:
     id: str
-    exercise: str                   # "handstand" | "muscleup"
     source_name: str                # original upload filename for the UI
     sources: List[str]
     target_height: int
@@ -88,7 +84,6 @@ class Job:
     def to_dict(self) -> dict:
         return {
             "id": self.id,
-            "exercise": self.exercise,
             "source_name": self.source_name,
             "status": self.status.value,
             "progress": round(self.progress, 1),
@@ -112,14 +107,12 @@ class JobStore:
 
     def create(
         self,
-        exercise: str,
         sources: List[str],
         target_height: int,
         source_name: str,
     ) -> Job:
         job = Job(
             id=uuid.uuid4().hex[:12],
-            exercise=exercise,
             source_name=source_name,
             sources=sources,
             target_height=target_height,
@@ -181,13 +174,6 @@ def _cleanup_scratch(job: Job, output_path: Optional[str] = None) -> None:
             pass
 
 
-def _make_analyzer(job: Job):
-    path = job.sources[0]
-    if job.exercise == "muscleup":
-        return MuscleUpAnalyzer(path)
-    return HandstandAnalyzer(path)
-
-
 def _run_job(job: Job) -> None:
     if job.cancel_event.is_set():
         job.status = JobStatus.CANCELLED
@@ -204,7 +190,7 @@ def _run_job(job: Job) -> None:
         job.total = total
 
     try:
-        analyzer = _make_analyzer(job)
+        analyzer = HandstandAnalyzer(job.sources[0])
         analyzer.export(
             output_path,
             job.target_height,
@@ -231,22 +217,18 @@ def _run_job(job: Job) -> None:
 
 
 def submit(
-    exercise: str,
     source_path: str,
     source_name: str,
     target_height: int = 0,
 ) -> Job:
     """Create a job and enqueue it on the shared worker."""
-    if exercise not in EXERCISES:
-        raise ValueError(f"unknown exercise: {exercise}")
     _ensure_worker()
-    job = store.create(exercise, [source_path], target_height, source_name)
+    job = store.create([source_path], target_height, source_name)
     _job_queue.put(job)
     return job
 
 
 def submit_many(
-    exercise: str,
     items: List[tuple],
     target_height: int = 0,
 ) -> List[Job]:
@@ -255,7 +237,7 @@ def submit_many(
     Processed FIFO on the shared worker.
     """
     return [
-        submit(exercise, path, name, target_height)
+        submit(path, name, target_height)
         for path, name in items
     ]
 
