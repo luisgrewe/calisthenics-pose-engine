@@ -33,15 +33,30 @@ fi
 command -v ffmpeg >/dev/null 2>&1 || \
   echo "note: ffmpeg not found — exports will have no audio (brew install ffmpeg)"
 
-cleanup() { kill 0 2>/dev/null || true; }
+API_PID=""
+VITE_PID=""
+
+cleanup() {
+  trap - EXIT INT TERM
+  if [[ -n "$API_PID" ]]; then
+    kill "$API_PID" 2>/dev/null || true
+  fi
+  if [[ -n "$VITE_PID" ]]; then
+    kill "$VITE_PID" 2>/dev/null || true
+  fi
+  wait 2>/dev/null || true
+}
 trap cleanup EXIT INT TERM
 
 "$VENV_PY" -m uvicorn server.main:app --host 127.0.0.1 --port "$API_PORT" &
+API_PID=$!
+
 (cd web && npm run dev) &
+VITE_PID=$!
 
 echo ""
 echo "  API  →  http://127.0.0.1:${API_PORT}"
 echo "  App  →  http://localhost:5173"
 echo ""
 
-wait
+wait "$API_PID" "$VITE_PID" 2>/dev/null || true

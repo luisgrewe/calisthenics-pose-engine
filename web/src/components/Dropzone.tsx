@@ -50,6 +50,14 @@ export function Dropzone({ label, files, onFiles, disabled }: Props) {
       </span>
 
       <div
+        role={files.length === 0 ? "button" : undefined}
+        tabIndex={disabled || files.length > 0 ? -1 : 0}
+        onKeyDown={(e) => {
+          if (files.length === 0 && !disabled && (e.key === "Enter" || e.key === " ")) {
+            e.preventDefault();
+            inputRef.current?.click();
+          }
+        }}
         onDragOver={(e) => {
           e.preventDefault();
           if (!disabled) setDragging(true);
@@ -58,8 +66,8 @@ export function Dropzone({ label, files, onFiles, disabled }: Props) {
         onDrop={handleDrop}
         onClick={() => !disabled && inputRef.current?.click()}
         className={cn(
-          "group relative overflow-hidden rounded-2xl border border-dashed",
-          "transition-all duration-200 ease-out",
+          "group relative overflow-hidden rounded-2xl border border-dashed outline-none",
+          "transition-all duration-200 ease-out focus-visible:ring-2 focus-visible:ring-accent/50",
           disabled
             ? "cursor-not-allowed border-ink-700 opacity-50"
             : "cursor-pointer",

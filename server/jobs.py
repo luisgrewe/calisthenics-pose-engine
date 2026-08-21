@@ -9,6 +9,7 @@ video users watch.
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import sys
@@ -23,6 +24,8 @@ from typing import Dict, List, Optional
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from handstand_analyzer import ExportCancelled, HandstandAnalyzer  # noqa: E402
 
+logger = logging.getLogger("calisthenics_engine.jobs")
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 # Finished videos sit here until the user clicks Download; then they are
@@ -30,6 +33,7 @@ UPLOAD_DIR = os.path.join(BASE_DIR, "uploads")
 # the place users look for their files.
 RESULT_DIR = os.path.join(UPLOAD_DIR, "results")
 DOWNLOADS_DIR = os.path.join(os.path.expanduser("~"), "Downloads")
+MAX_STORED_JOBS = 200
 
 os.makedirs(UPLOAD_DIR, exist_ok=True)
 os.makedirs(RESULT_DIR, exist_ok=True)
@@ -59,50 +63,83 @@ class Job:
     started_at: Optional[float] = None
     finished_at: Optional[float] = None
     cancel_event: threading.Event = field(default_factory=threading.Event)
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
 
     @property
     def progress(self) -> float:
-        if self.status is JobStatus.DONE:
-            return 100.0
-        if not self.total:
-            return 0.0
-        return min(100.0, 100.0 * self.current / self.total)
+        with self._lock:
+            if self.status is JobStatus.DONE:
+                return 100.0
+            if not self.total:
+                return 0.0
+            return min(100.0, 100.0 * self.current / self.total)
 
     @property
     def eta_seconds(self) -> Optional[float]:
         """Estimated seconds remaining, based on observed throughput."""
-        if self.status is not JobStatus.PROCESSING or not self.started_at:
-            return None
-        if self.current <= 0 or self.total <= 0:
-            return None
-        elapsed = time.time() - self.started_at
-        rate = self.current / elapsed
-        if rate <= 0:
-            return None
-        return max(0.0, (self.total - self.current) / rate)
+        with self._lock:
+            if self.status is not JobStatus.PROCESSING or not self.started_at:
+                return None
+            if self.current <= 0 or self.total <= 0:
+                return None
+            elapsed = time.time() - self.started_at
+            if elapsed <= 0:
+                return None
+            rate = self.current / elapsed
+            if rate <= 0:
+                return None
+            return max(0.0, (self.total - self.current) / rate)
+
+    def set_progress(self, current: int, total: int) -> None:
+        with self._lock:
+            self.current = current
+            self.total = total
 
     def to_dict(self) -> dict:
+        with self._lock:
+            current = self.current
+            total = self.total
+            status = self.status
+            error = self.error
+            started_at = self.started_at
+
+        if status is JobStatus.DONE:
+            prog = 100.0
+        elif not total:
+            prog = 0.0
+        else:
+            prog = min(100.0, 100.0 * current / total)
+
+        eta = None
+        if status is JobStatus.PROCESSING and started_at and current > 0 and total > 0:
+            elapsed = time.time() - started_at
+            if elapsed > 0:
+                rate = current / elapsed
+                if rate > 0:
+                    eta = max(0.0, (total - current) / rate)
+
         return {
             "id": self.id,
             "source_name": self.source_name,
-            "status": self.status.value,
-            "progress": round(self.progress, 1),
-            "current": self.current,
-            "total": self.total,
-            "error": self.error,
-            "eta_seconds": self.eta_seconds,
+            "status": status.value,
+            "progress": round(prog, 1),
+            "current": current,
+            "total": total,
+            "error": error,
+            "eta_seconds": eta,
             "download_url": (
                 f"/api/jobs/{self.id}/download"
-                if self.status is JobStatus.DONE else None
+                if status is JobStatus.DONE else None
             ),
         }
 
 
 class JobStore:
-    """Thread-safe registry of jobs."""
+    """Thread-safe registry of jobs with automatic old job pruning."""
 
-    def __init__(self) -> None:
+    def __init__(self, max_jobs: int = MAX_STORED_JOBS) -> None:
         self._jobs: Dict[str, Job] = {}
+        self._max_jobs = max_jobs
         self._lock = threading.Lock()
 
     def create(
@@ -119,6 +156,7 @@ class JobStore:
         )
         with self._lock:
             self._jobs[job.id] = job
+            self._prune_if_needed()
         return job
 
     def get(self, job_id: str) -> Optional[Job]:
@@ -130,6 +168,20 @@ class JobStore:
             return sorted(
                 self._jobs.values(), key=lambda j: j.created_at, reverse=True
             )
+
+    def _prune_if_needed(self) -> None:
+        if len(self._jobs) <= self._max_jobs:
+            return
+        # Find finished / terminal jobs sorted oldest first
+        terminal = [
+            j for j in self._jobs.values()
+            if j.status in (JobStatus.DONE, JobStatus.ERROR, JobStatus.CANCELLED)
+        ]
+        terminal.sort(key=lambda j: j.created_at)
+        excess = len(self._jobs) - self._max_jobs
+        for j in terminal[:excess]:
+            self._jobs.pop(j.id, None)
+            _cleanup_scratch(j, j.output_path)
 
 
 store = JobStore()
@@ -145,7 +197,7 @@ def _ensure_worker() -> None:
     with _worker_lock:
         if _worker_started:
             return
-        thread = threading.Thread(target=_worker_loop, daemon=True)
+        thread = threading.Thread(target=_worker_loop, daemon=True, name="JobWorker")
         thread.start()
         _worker_started = True
 
@@ -159,6 +211,8 @@ def _worker_loop() -> None:
             if job.cancel_event.is_set() or job.status is JobStatus.CANCELLED:
                 continue
             _run_job(job)
+        except Exception:
+            logger.exception("Unexpected error in worker loop for job %s", getattr(job, 'id', 'unknown'))
         finally:
             _job_queue.task_done()
 
@@ -169,7 +223,8 @@ def _cleanup_scratch(job: Job, output_path: Optional[str] = None) -> None:
         paths.append(output_path)
     for path in paths:
         try:
-            os.remove(path)
+            if os.path.exists(path):
+                os.remove(path)
         except OSError:
             pass
 
@@ -186,8 +241,7 @@ def _run_job(job: Job) -> None:
     output_path = os.path.join(RESULT_DIR, f"{job.id}.mp4")
 
     def progress(current: int, total: int, _frame=None) -> None:
-        job.current = current
-        job.total = total
+        job.set_progress(current, total)
 
     try:
         analyzer = HandstandAnalyzer(job.sources[0])
@@ -209,6 +263,7 @@ def _run_job(job: Job) -> None:
         job.status = JobStatus.CANCELLED
         _cleanup_scratch(job, output_path)
     except Exception as exc:
+        logger.exception("Failed processing job %s", job.id)
         job.error = f"{type(exc).__name__}: {exc}"
         job.status = JobStatus.ERROR
         _cleanup_scratch(job, output_path)
@@ -229,7 +284,7 @@ def submit(
 
 
 def submit_many(
-    items: List[tuple],
+    items: List[tuple[str, str]],
     target_height: int = 0,
 ) -> List[Job]:
     """

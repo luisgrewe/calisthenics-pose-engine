@@ -4,12 +4,12 @@ Handstand Pose Analyzer v2
 Production-grade biomechanical analysis of handstand video using MediaPipe Pose.
 
 Usage:
-    1. Set `video_path` in the __main__ block to your video file.
-    2. Run: python handstand_analyzer.py
-    3. Press 'q' to quit the playback window at any time.
+    1. CLI: python handstand_analyzer.py path/to/video.mp4
+    2. Export: python handstand_analyzer.py path/to/video.mp4 -o out.mp4
+    3. Press 'q' to quit the interactive playback window at any time.
 
 Dependencies:
-    pip install opencv-python mediapipe numpy
+    pip install opencv-python mediapipe numpy pillow
 
 Model:
     Requires the MediaPipe Pose Landmarker task bundle. Download once with:
@@ -17,6 +17,8 @@ Model:
         curl -sSL -o models/pose_landmarker_full.task \\
           https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_full/float16/latest/pose_landmarker_full.task
 """
+
+from __future__ import annotations
 
 import argparse
 import math
@@ -57,6 +59,7 @@ def _temp_path(suffix: str) -> str:
 
 
 def ffmpeg_available() -> bool:
+    """Return True if ffmpeg executable is available in PATH."""
     return shutil.which("ffmpeg") is not None
 
 
@@ -77,7 +80,8 @@ def _mux_audio(
     os.makedirs(os.path.dirname(os.path.abspath(output_path)) or ".", exist_ok=True)
 
     if not ffmpeg_available():
-        shutil.move(video_path, output_path)
+        if os.path.exists(video_path):
+            shutil.move(video_path, output_path)
         return
 
     cmd = [
@@ -102,10 +106,12 @@ def _mux_audio(
 
     try:
         subprocess.run(cmd, check=True, capture_output=True)
-        os.remove(video_path)
+        if os.path.exists(video_path):
+            os.remove(video_path)
     except (subprocess.CalledProcessError, OSError):
         # Fall back to the silent OpenCV render rather than losing the export
-        shutil.move(video_path, output_path)
+        if os.path.exists(video_path):
+            shutil.move(video_path, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -339,6 +345,13 @@ class HandstandAnalyzer:
         self._hold: Optional[HoldTimer] = None
         self._landmarker: Optional[vision.PoseLandmarker] = None
 
+    def __enter__(self) -> HandstandAnalyzer:
+        self.prepare()
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
     # ------------------------------------------------------------------
     # Public entry point
     # ------------------------------------------------------------------
@@ -356,8 +369,8 @@ class HandstandAnalyzer:
         """
         Open the video and initialise the model, smoother and tracker.
 
-        Separated from `run()` so the export path and `ComparisonAnalyzer`
-        can drive the pipeline frame-by-frame without a display loop.
+        Separated from `run()` so the export path can drive the pipeline
+        frame-by-frame without an active display loop.
         """
         self._open_video()
         self._smoother = PoseSmoother(freq=self._fps)
@@ -435,7 +448,7 @@ class HandstandAnalyzer:
         return vision.PoseLandmarker.create_from_options(options)
 
     # ------------------------------------------------------------------
-    # Frame-level helpers (shared by playback, export and comparison)
+    # Frame-level helpers
     # ------------------------------------------------------------------
 
     def read_frame(self, target_height: int = 0) -> Optional[np.ndarray]:
@@ -444,6 +457,8 @@ class HandstandAnalyzer:
 
         Returns None when the video is exhausted.
         """
+        if self._cap is None:
+            return None
         ret, frame = self._cap.read()
         if not ret:
             return None
@@ -486,6 +501,8 @@ class HandstandAnalyzer:
         rgb = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
         mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb)
         timestamp_ms = int(ts_counter * 1000.0 / self._fps)
+        if self._landmarker is None:
+            return frame
         results = self._landmarker.detect_for_video(mp_image, timestamp_ms)
 
         if results.pose_landmarks:
@@ -493,7 +510,8 @@ class HandstandAnalyzer:
         else:
             bio = BiomechanicsResult(valid=False)
 
-        return self._render_overlay(frame, bio, self._hold.update(bio))
+        hold_duration = self._hold.update(bio) if self._hold else 0.0
+        return self._render_overlay(frame, bio, hold_duration)
 
     # ------------------------------------------------------------------
     # Headless export
@@ -570,14 +588,12 @@ class HandstandAnalyzer:
             )
             tmp_video = None  # owned by output_path / removed by mux
             return output_path
-        except ExportCancelled:
+        finally:
             if tmp_video and os.path.exists(tmp_video):
                 try:
                     os.remove(tmp_video)
                 except OSError:
                     pass
-            raise
-        finally:
             self.close()
 
     # ------------------------------------------------------------------
@@ -628,8 +644,9 @@ class HandstandAnalyzer:
                 else:
                     bio = BiomechanicsResult(valid=False)
 
+                hold_duration = self._hold.update(bio) if self._hold else 0.0
                 last_canvas = self._render_overlay(
-                    frame, bio, self._hold.update(bio), paused
+                    frame, bio, hold_duration, paused
                 )
 
             elif last_canvas is not None:
@@ -788,6 +805,9 @@ class HandstandAnalyzer:
             return None
 
     def _apply_smoothing(self, raw: JointCoords, side: str) -> JointCoords:
+        if self._smoother is None:
+            return raw
+
         def s(name: str, c: Tuple[float, float]) -> Tuple[float, float]:
             return self._smoother.smooth(f"{side}_{name}", c[0], c[1])
 
@@ -807,12 +827,17 @@ class HandstandAnalyzer:
         vertex: Tuple[float, float],
         b: Tuple[float, float],
     ) -> float:
-        va = np.array([a[0] - vertex[0], a[1] - vertex[1]], dtype=float)
-        vb = np.array([b[0] - vertex[0], b[1] - vertex[1]], dtype=float)
-        na, nb = np.linalg.norm(va), np.linalg.norm(vb)
+        """
+        Compute interior angle at `vertex` between vector vertex->a and vertex->b.
+        Uses float math directly for 0 allocations in per-frame tight loops.
+        """
+        vax, vay = a[0] - vertex[0], a[1] - vertex[1]
+        vbx, vby = b[0] - vertex[0], b[1] - vertex[1]
+        na = math.hypot(vax, vay)
+        nb = math.hypot(vbx, vby)
         if na < 1e-6 or nb < 1e-6:
             return 0.0
-        cos_t = np.clip(np.dot(va, vb) / (na * nb), -1.0, 1.0)
+        cos_t = max(-1.0, min(1.0, (vax * vbx + vay * vby) / (na * nb)))
         return float(math.degrees(math.acos(cos_t)))
 
     # ------------------------------------------------------------------
@@ -886,8 +911,8 @@ class HandstandAnalyzer:
         Size the overlay against the athlete rather than the frame.
 
         Torso length is a stable proxy for how large the body appears, so the
-        skeleton stays proportional whether the clip is 4K or a small
-        comparison panel, and whether the athlete is close or far away.
+        skeleton stays proportional whether the clip is 4K or 1080p,
+        and whether the athlete is close or far away.
         """
         torso = math.hypot(
             j.shoulder[0] - j.hip[0],
@@ -956,14 +981,15 @@ class HandstandAnalyzer:
     ) -> None:
         """Draw a small arc at `vertex` sweeping the interior angle between a and b."""
         vx, vy = int(vertex[0]), int(vertex[1])
-        va = np.array([a[0] - vertex[0], a[1] - vertex[1]], dtype=float)
-        vb = np.array([b[0] - vertex[0], b[1] - vertex[1]], dtype=float)
-        na, nb = np.linalg.norm(va), np.linalg.norm(vb)
+        vax, vay = a[0] - vertex[0], a[1] - vertex[1]
+        vbx, vby = b[0] - vertex[0], b[1] - vertex[1]
+        na = math.hypot(vax, vay)
+        nb = math.hypot(vbx, vby)
         if na < 1e-6 or nb < 1e-6:
             return
 
-        angle_a = math.degrees(math.atan2(-va[1], va[0]))
-        angle_b = math.degrees(math.atan2(-vb[1], vb[0]))
+        angle_a = math.degrees(math.atan2(-vay, vax))
+        angle_b = math.degrees(math.atan2(-vby, vbx))
 
         # Ensure we sweep the shorter (interior) arc
         start = min(angle_a, angle_b)
@@ -1023,221 +1049,6 @@ class HandstandAnalyzer:
             canvas, msg, ((w - tw) // 2, h // 2),
             self.FONT, 0.65, self.C_BAD, 2, cv2.LINE_AA,
         )
-
-
-# ---------------------------------------------------------------------------
-# Comparison Analyzer — two videos stacked into one 9:16 portrait frame
-# ---------------------------------------------------------------------------
-
-class ComparisonAnalyzer:
-    """
-    Runs two independent analysis pipelines and stacks their output
-    vertically into a single 9:16 portrait video, ready for Instagram.
-
-    Each video keeps its own landmarker, smoother and stability tracker, so
-    the two analyses never influence one another.
-    """
-
-    WIN_NAME = "Comparison  [Q quit | F fullscreen]"
-    ASPECT_W, ASPECT_H = 9, 16
-
-    def __init__(
-        self,
-        path_a: str,
-        path_b: str,
-        model_path: str = HandstandAnalyzer.DEFAULT_MODEL_PATH,
-    ) -> None:
-        self._a = HandstandAnalyzer(path_a, model_path)
-        self._b = HandstandAnalyzer(path_b, model_path)
-        self._audio_source = path_a
-
-    # ------------------------------------------------------------------
-
-    def export(
-        self,
-        output_path: str,
-        target_height: int = 1920,
-        progress_cb: Optional[ProgressCallback] = None,
-        cancel_check: Optional[CancelCheck] = None,
-    ) -> str:
-        """
-        Render both videos stacked and write a 9:16 portrait file.
-
-        Clips are aligned by wall-clock time, not by frame index. That keeps
-        a 30 fps clip and a 60 fps clip playing at the same real-world speed
-        instead of stretching the faster one into slow motion.
-        """
-        self._a.prepare()
-        self._b.prepare()
-        tmp_video: Optional[str] = None
-        try:
-            # 0 = size from the sources: each panel is tall enough for the
-            # taller clip at native height, canvas stays 9:16.
-            if target_height <= 0:
-                _, ha = self._a.display_size()
-                _, hb = self._b.display_size()
-                target_height = max(ha, hb, 1) * 2
-
-            out_h = max(2, target_height & ~1)
-            out_w = max(2, int(out_h * self.ASPECT_W / self.ASPECT_H) & ~1)
-            panel_h = out_h // 2
-
-            fps_a = float(max(1.0, round(self._a._fps, 3)))
-            fps_b = float(max(1.0, round(self._b._fps, 3)))
-            n_a = max(1, int(self._a._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-            n_b = max(1, int(self._b._cap.get(cv2.CAP_PROP_FRAME_COUNT)))
-            dur_a = n_a / fps_a
-            dur_b = n_b / fps_b
-            duration = max(dur_a, dur_b)
-
-            # Prefer the higher rate so the smoother source keeps its motion.
-            # The slower clip simply holds its current frame between ticks.
-            out_fps = max(fps_a, fps_b)
-            total = max(1, int(round(duration * out_fps)))
-
-            tmp_video = _temp_path(".mp4")
-            writer = cv2.VideoWriter(
-                tmp_video,
-                cv2.VideoWriter_fourcc(*"avc1"),
-                out_fps,
-                (out_w, out_h),
-            )
-            if not writer.isOpened():
-                raise RuntimeError("Could not open a video writer (avc1/H.264)")
-
-            try:
-                last_a: Optional[np.ndarray] = None
-                last_b: Optional[np.ndarray] = None
-                idx_a = 0
-                idx_b = 0
-                eof_a = False
-                eof_b = False
-
-                for out_i in range(total):
-                    if cancel_check and cancel_check():
-                        raise ExportCancelled()
-
-                    t = out_i / out_fps
-                    target_a = min(n_a - 1, int(t * fps_a))
-                    target_b = min(n_b - 1, int(t * fps_b))
-
-                    while not eof_a and idx_a <= target_a:
-                        frame_a = self._a.read_frame(panel_h)
-                        if frame_a is None:
-                            eof_a = True
-                            break
-                        last_a = self._a.analyze_frame(frame_a, idx_a)
-                        idx_a += 1
-
-                    while not eof_b and idx_b <= target_b:
-                        frame_b = self._b.read_frame(panel_h)
-                        if frame_b is None:
-                            eof_b = True
-                            break
-                        last_b = self._b.analyze_frame(frame_b, idx_b)
-                        idx_b += 1
-
-                    canvas = self._stack(last_a, last_b, out_w, panel_h)
-                    writer.write(canvas)
-                    if progress_cb and (out_i + 1) % PROGRESS_INTERVAL == 0:
-                        progress_cb(out_i + 1, total, canvas)
-
-                if progress_cb:
-                    progress_cb(total, total, None)
-            finally:
-                writer.release()
-
-            _mux_audio(
-                tmp_video, self._audio_source, output_path,
-                duration=total / out_fps,
-            )
-            tmp_video = None
-            return output_path
-        except ExportCancelled:
-            if tmp_video and os.path.exists(tmp_video):
-                try:
-                    os.remove(tmp_video)
-                except OSError:
-                    pass
-            raise
-        finally:
-            self._a.close()
-            self._b.close()
-
-    # ------------------------------------------------------------------
-
-    def _stack(
-        self,
-        canvas_a: Optional[np.ndarray],
-        canvas_b: Optional[np.ndarray],
-        out_w: int,
-        panel_h: int,
-    ) -> np.ndarray:
-        top = self._fit_panel(canvas_a, out_w, panel_h)
-        bottom = self._fit_panel(canvas_b, out_w, panel_h)
-        stacked = np.vstack([top, bottom])
-        cv2.line(stacked, (0, panel_h), (out_w, panel_h), (255, 255, 255), 1)
-        return stacked
-
-    @staticmethod
-    def _fit_panel(
-        canvas: Optional[np.ndarray],
-        box_w: int,
-        box_h: int,
-    ) -> np.ndarray:
-        """Letterbox a panel into an exact box without stretching it."""
-        panel = np.zeros((box_h, box_w, 3), dtype=np.uint8)
-        if canvas is None:
-            return panel
-
-        h, w = canvas.shape[:2]
-        scale = min(box_w / w, box_h / h)
-        new_w = max(1, int(w * scale))
-        new_h = max(1, int(h * scale))
-        resized = cv2.resize(canvas, (new_w, new_h), interpolation=cv2.INTER_AREA)
-
-        x = (box_w - new_w) // 2
-        y = (box_h - new_h) // 2
-        panel[y:y + new_h, x:x + new_w] = resized
-        return panel
-
-    # ------------------------------------------------------------------
-
-    def run(self, target_height: int = 1280) -> None:
-        """Interactive side-by-side playback in an OpenCV window."""
-        self._a.prepare()
-        self._b.prepare()
-        try:
-            out_h = max(2, target_height & ~1)
-            out_w = max(2, int(out_h * self.ASPECT_W / self.ASPECT_H) & ~1)
-            panel_h = out_h // 2
-
-            cv2.namedWindow(self.WIN_NAME, cv2.WINDOW_NORMAL)
-            cv2.resizeWindow(self.WIN_NAME, out_w // 2, out_h // 2)
-
-            idx = 0
-            last_a = last_b = None
-            while True:
-                frame_a = self._a.read_frame(panel_h)
-                frame_b = self._b.read_frame(panel_h)
-                if frame_a is None and frame_b is None:
-                    break
-                if frame_a is not None:
-                    last_a = self._a.analyze_frame(frame_a, idx)
-                if frame_b is not None:
-                    last_b = self._b.analyze_frame(frame_b, idx)
-
-                cv2.imshow(self.WIN_NAME, self._stack(last_a, last_b, out_w, panel_h))
-                idx += 1
-
-                if cv2.waitKey(1) & 0xFF == ord("q"):
-                    break
-                if cv2.getWindowProperty(self.WIN_NAME, cv2.WND_PROP_VISIBLE) < 1:
-                    break
-        finally:
-            self._a.close()
-            self._b.close()
-            cv2.destroyAllWindows()
 
 
 # ---------------------------------------------------------------------------

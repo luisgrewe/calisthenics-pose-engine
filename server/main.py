@@ -11,7 +11,7 @@ import os
 import shutil
 import sys
 import uuid
-from typing import List
+from typing import Any, Dict, List
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
@@ -28,7 +28,7 @@ app = FastAPI(title="Calisthenics Pose Engine API", version="1.1.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"^https?://(localhost|127\.0\.0\.1)(:\d+)?$",
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -36,7 +36,7 @@ app.add_middleware(
 
 
 @app.get("/api/health")
-def health() -> dict:
+def health() -> Dict[str, Any]:
     return {
         "status": "ok",
         "ffmpeg": ffmpeg_available(),
@@ -64,7 +64,7 @@ def _save_upload(upload: UploadFile) -> tuple[str, str]:
 @app.post("/api/analyze")
 async def analyze(
     files: List[UploadFile] = File(...),
-) -> dict:
+) -> Dict[str, List[Dict[str, Any]]]:
     """
     Start one independent handstand analysis job per uploaded file.
 
@@ -72,7 +72,7 @@ async def analyze(
     concatenate elsewhere.
     """
     if not files:
-        raise HTTPException(400, "upload at least one video")
+        raise HTTPException(status_code=400, detail="Upload at least one video")
 
     saved: List[tuple[str, str]] = []
     try:
@@ -81,7 +81,8 @@ async def analyze(
     except Exception:
         for path, _name in saved:
             try:
-                os.remove(path)
+                if os.path.exists(path):
+                    os.remove(path)
             except OSError:
                 pass
         raise
@@ -91,26 +92,27 @@ async def analyze(
 
 
 @app.get("/api/jobs")
-def list_jobs() -> list:
+def list_jobs() -> List[Dict[str, Any]]:
     return [job.to_dict() for job in jobs.store.all()]
 
 
 @app.get("/api/jobs/{job_id}")
-def get_job(job_id: str) -> dict:
+def get_job(job_id: str) -> Dict[str, Any]:
     job = jobs.store.get(job_id)
     if job is None:
-        raise HTTPException(404, "job not found")
+        raise HTTPException(status_code=404, detail="Job not found")
     return job.to_dict()
 
 
 @app.post("/api/jobs/{job_id}/cancel")
-def cancel_job(job_id: str) -> dict:
+def cancel_job(job_id: str) -> Dict[str, Any]:
     job = jobs.store.get(job_id)
     if job is None:
-        raise HTTPException(404, "job not found")
+        raise HTTPException(status_code=404, detail="Job not found")
     if job.status not in (jobs.JobStatus.QUEUED, jobs.JobStatus.PROCESSING):
         raise HTTPException(
-            409, f"job cannot be cancelled (status: {job.status.value})"
+            status_code=409,
+            detail=f"Job cannot be cancelled (status: {job.status.value})"
         )
     jobs.cancel(job_id)
     refreshed = jobs.store.get(job_id)
@@ -128,11 +130,14 @@ def download(job_id: str, save: bool = False) -> FileResponse:
     """
     job = jobs.store.get(job_id)
     if job is None:
-        raise HTTPException(404, "job not found")
+        raise HTTPException(status_code=404, detail="Job not found")
     if job.status is not jobs.JobStatus.DONE or not job.output_path:
-        raise HTTPException(409, f"job is not finished (status: {job.status.value})")
+        raise HTTPException(
+            status_code=409,
+            detail=f"Job is not finished (status: {job.status.value})"
+        )
     if not os.path.exists(job.output_path):
-        raise HTTPException(410, "output file is no longer available")
+        raise HTTPException(status_code=410, detail="Output file is no longer available")
 
     base = os.path.splitext(job.source_name)[0] or "clip"
     # Keep downloads filesystem-safe and short

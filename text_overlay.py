@@ -52,7 +52,10 @@ def load_font(size: int, weight: int = 600) -> ImageFont.ImageFont:
             continue
         _apply_weight(font, weight)
         return font
-    return ImageFont.load_default(size)
+    try:
+        return ImageFont.load_default(size)
+    except TypeError:
+        return ImageFont.load_default()
 
 
 def _apply_weight(font: ImageFont.FreeTypeFont, weight: int) -> None:
